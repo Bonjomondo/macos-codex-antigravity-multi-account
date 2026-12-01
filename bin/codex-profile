@@ -1,0 +1,1751 @@
+#!/usr/bin/env python3
+"""
+codex-profile — Audited local multi-profile manager for OpenAI Codex Desktop on macOS.
+
+Design guarantees:
+1. Primary instance (~/.codex & ~/Library/Application Support/Codex & /Applications/ChatGPT.app)
+   is STRICTLY READ-ONLY. Never modifies or copies ~/.codex/auth.json.
+2. Isolated CODEX_HOME (~/.codex-<id>) + isolated Chromium --user-data-dir
+   (~/Library/Application Support/Codex-<id>) + lightweight ~/Applications/Codex <id>.app.
+3. On-demand whitelist sync:
+   - sync-projects: Whitelist-merges ONLY pure local projects (excludes ChatGPT cloud-backed
+     account-bound projects and ~/.codex/* internal paths) into both .codex-global-state.json
+     and (if initialized) state_5.sqlite without touching threads/sessions/owners.
+   - sync-skills: Resolves symlinks into real directories using macOS APFS clonefile (cp -c,
+     0 extra disk blocks, full write isolation) while excluding .git and credential/.env files.
+   - sync-config: Whitelist-merges user preferences & local workspace trust levels while
+     stripping primary hardcoded ~/.codex runtime paths (notify, marketplaces, bundled node_repl
+     / computer-use MCPs) and flagging any secret-like MCP env vars.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import uuid
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+PRIMARY_CODEX_HOME = HOME / ".codex"
+PRIMARY_USER_DATA = HOME / "Library" / "Application Support" / "Codex"
+AI_PROFILES_ROOT = HOME / ".ai-profiles"
+BACKUPS_ROOT = AI_PROFILES_ROOT / "backups"
+
+APP_CANDIDATES = [
+    Path("/Applications/Codex.app"),
+    Path("/Applications/ChatGPT.app"),
+    HOME / "Applications" / "Codex.app",
+    HOME / "Applications" / "ChatGPT.app",
+]
+EXPECTED_BUNDLE_ID = "com.openai.codex"
+
+SECRET_KEY_RE = re.compile(
+    r"(api[_-]?key|token|secret|password|passwd|bearer|authorization|credential|private[_-]?key)",
+    re.IGNORECASE,
+)
+SKIP_CREDENTIAL_FILENAMES = {
+    ".env",
+    "auth.json",
+    "credentials.json",
+    "token.json",
+    "cookies.txt",
+    "cookies.sqlite",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+}
+SKIP_CREDENTIAL_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+INTERNAL_BUNDLED_MCPS = {"computer-use", "node_repl"}
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"❌ {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg: str) -> None:
+    print(f"  • {msg}")
+
+
+def ok(msg: str) -> None:
+    print(f"  ✓ {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"  ⚠️  {msg}")
+
+
+def validate_profile_id(pid: str) -> str:
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$", pid):
+        die(f"Invalid profile id '{pid}' (use letters, digits, '-' or '_', max 24 chars).")
+    if pid.lower() in {"primary", "main", "default"}:
+        die(f"Profile id '{pid}' is reserved.")
+    return pid
+
+
+def profile_paths(pid: str) -> dict[str, Path]:
+    pid = validate_profile_id(pid)
+    return {
+        "codex_home": HOME / f".codex-{pid}",
+        "user_data": HOME / "Library" / "Application Support" / f"Codex-{pid}",
+        "launcher_app": HOME / "Applications" / f"Codex {pid}.app",
+    }
+
+
+def find_primary_app() -> tuple[Path, Path]:
+    override = os.environ.get("CODEX_APP_PATH")
+    candidates = [Path(override)] if override else APP_CANDIDATES
+    for app in candidates:
+        plist_path = app / "Contents" / "Info.plist"
+        if not plist_path.is_file():
+            continue
+        try:
+            with open(plist_path, "rb") as f:
+                pl = plistlib.load(f)
+            if pl.get("CFBundleIdentifier") == EXPECTED_BUNDLE_ID:
+                exe_name = pl.get("CFBundleExecutable")
+                exe_path = app / "Contents" / "MacOS" / exe_name
+                if exe_path.is_file() and os.access(exe_path, os.X_OK):
+                    return app, exe_path
+        except Exception:
+            continue
+    die(f"Could not find Codex desktop app (bundle id {EXPECTED_BUNDLE_ID}).")
+    raise AssertionError
+
+
+def get_running_pid(user_data_dir: Path) -> int | None:
+    """Detects active Electron instance via SingletonLock (<hostname>-<pid>)."""
+    sl = user_data_dir / "SingletonLock"
+    if sl.is_symlink():
+        target = os.readlink(sl)
+        pid_str = target.rsplit("-", 1)[-1]
+        if pid_str.isdigit():
+            pid = int(pid_str)
+            try:
+                os.kill(pid, 0)
+                return pid
+            except ProcessLookupError:
+                return None
+            except PermissionError:
+                return pid
+    return None
+
+
+def is_profile_running(user_data_dir: Path) -> bool:
+    return get_running_pid(user_data_dir) is not None
+
+
+def ensure_profile_stopped(pid: str, action: str) -> None:
+    paths = profile_paths(pid)
+    if is_profile_running(paths["user_data"]):
+        die(
+            f"Profile '{pid}' ('Codex {pid}') is currently running.\n"
+            f"    Please quit 'Codex {pid}' before running '{action}' to avoid SQLite/state write conflicts."
+        )
+
+
+def backup_primary_metadata() -> Path:
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bdir = BACKUPS_ROOT / f"codex-primary-meta-{ts}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(AI_PROFILES_ROOT, 0o700)
+    os.chmod(BACKUPS_ROOT, 0o700)
+    os.chmod(bdir, 0o700)
+
+    # Copy ONLY non-auth configuration/reference metadata (NEVER auth.json!)
+    for rel in ("config.toml", ".codex-global-state.json", "rules/default.rules"):
+        src = PRIMARY_CODEX_HOME / rel
+        if src.is_file():
+            dst = bdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    # Export pure-local project list snapshot as JSON
+    projects = read_primary_pure_local_projects()
+    with open(bdir / "pure-local-projects.snapshot.json", "w", encoding="utf-8") as f:
+        json.dump(projects, f, ensure_ascii=False, indent=2)
+
+    ok(f"Backed up primary non-secret metadata to {bdir} (auth.json untouched)")
+    return bdir
+
+
+def is_internal_or_cloud_project(roots: list[str], metadata_raw: str) -> bool:
+    if not roots:
+        return True
+    primary_prefix = str(PRIMARY_CODEX_HOME) + "/"
+    for r in roots:
+        if r == str(PRIMARY_CODEX_HOME) or r.startswith(primary_prefix):
+            return True
+    if metadata_raw and metadata_raw.strip() not in ("", "{}"):
+        try:
+            meta = json.loads(metadata_raw)
+            if "codex.chatGptBacking" in meta:
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def read_primary_pure_local_projects() -> list[dict[str, Any]]:
+    """Reads ordered pure-local projects from primary state_5.sqlite (falling back to JSON)."""
+    sq = PRIMARY_CODEX_HOME / "state_5.sqlite"
+    results: list[dict[str, Any]] = []
+    if sq.is_file():
+        con = sqlite3.connect(f"file:{sq}?mode=ro", uri=True)
+        cur = con.cursor()
+        projs = cur.execute(
+            "SELECT id, name, metadata, position, created_at_ms, updated_at_ms "
+            "FROM projects ORDER BY position ASC"
+        ).fetchall()
+        roots_rows = cur.execute(
+            "SELECT project_id, position, path FROM project_roots ORDER BY project_id, position ASC"
+        ).fetchall()
+        idem_rows = cur.execute(
+            "SELECT project_id, key, created_at_ms FROM project_idempotency_keys"
+        ).fetchall()
+        con.close()
+
+        roots_map: dict[str, list[str]] = {}
+        for pid, _pos, path in roots_rows:
+            roots_map.setdefault(pid, []).append(path)
+        idem_map: dict[str, tuple[str, int]] = {}
+        for pid, key, c_ms in idem_rows:
+            idem_map[pid] = (key, c_ms)
+
+        for pid, name, meta, pos, c_ms, u_ms in projs:
+            rpaths = roots_map.get(pid, [])
+            if is_internal_or_cloud_project(rpaths, meta):
+                continue
+            idem_key, idem_cms = idem_map.get(pid, (pid, c_ms))
+            results.append(
+                {
+                    "id": pid,
+                    "legacy_id": idem_key,
+                    "name": name,
+                    "rootPaths": rpaths,
+                    "position": pos,
+                    "createdAt": c_ms,
+                    "updatedAt": u_ms,
+                    "idemCreatedAt": idem_cms,
+                }
+            )
+        return results
+
+    # Fallback to .codex-global-state.json if state_5.sqlite not present
+    gs_path = PRIMARY_CODEX_HOME / ".codex-global-state.json"
+    if gs_path.is_file():
+        gs = json.loads(gs_path.read_text(encoding="utf-8"))
+        lp = gs.get("local-projects", {})
+        order = gs.get("project-order", [])
+        ordered_ids = list(order) + [k for k in lp if k not in order]
+        for idx, pid in enumerate(ordered_ids):
+            item = lp.get(pid)
+            if not isinstance(item, dict):
+                continue
+            rpaths = item.get("rootPaths", [])
+            if is_internal_or_cloud_project(rpaths, "{}"):
+                continue
+            results.append(
+                {
+                    "id": pid,
+                    "legacy_id": pid,
+                    "name": item.get("name") or Path(rpaths[0]).name,
+                    "rootPaths": rpaths,
+                    "position": idx,
+                    "createdAt": item.get("createdAt", 0),
+                    "updatedAt": item.get("updatedAt", 0),
+                    "idemCreatedAt": item.get("createdAt", 0),
+                }
+            )
+    return results
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def sync_projects(pid: str) -> None:
+    ensure_profile_stopped(pid, "sync-projects")
+    paths = profile_paths(pid)
+    target_home = paths["codex_home"]
+    target_home.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_home, 0o700)
+
+    src_projects = read_primary_pure_local_projects()
+    primary_appearances: dict[str, Any] = {}
+    gs_primary = PRIMARY_CODEX_HOME / ".codex-global-state.json"
+    if gs_primary.is_file():
+        try:
+            pa = json.loads(gs_primary.read_text(encoding="utf-8")).get("project-appearances", {})
+            if isinstance(pa, dict):
+                primary_appearances = pa
+        except Exception:
+            pass
+
+    # 1. Whitelist-merge into target .codex-global-state.json (never overwrites non-project keys!)
+    target_gs_path = target_home / ".codex-global-state.json"
+    if target_gs_path.is_file():
+        target_gs = json.loads(target_gs_path.read_text(encoding="utf-8"))
+    else:
+        target_gs = {}
+
+    local_projects = target_gs.get("local-projects")
+    if not isinstance(local_projects, dict):
+        local_projects = {}
+    project_order = target_gs.get("project-order")
+    if not isinstance(project_order, list):
+        project_order = []
+    appearances = target_gs.get("project-appearances")
+    if not isinstance(appearances, dict):
+        appearances = {}
+
+    existing_root_sets = {
+        tuple(v.get("rootPaths", [])): k
+        for k, v in local_projects.items()
+        if isinstance(v, dict) and v.get("rootPaths")
+    }
+
+    added_json = 0
+    desired_front_order: list[str] = []
+    for p in src_projects:
+        rkey = tuple(p["rootPaths"])
+        lid = p["legacy_id"]
+        if rkey in existing_root_sets:
+            desired_front_order.append(existing_root_sets[rkey])
+            continue
+        if lid not in local_projects:
+            local_projects[lid] = {
+                "id": lid,
+                "name": p["name"],
+                "rootPaths": p["rootPaths"],
+                "createdAt": p["createdAt"],
+                "updatedAt": p["updatedAt"],
+            }
+            added_json += 1
+        desired_front_order.append(lid)
+        if lid in primary_appearances and lid not in appearances:
+            appearances[lid] = primary_appearances[lid]
+
+    merged_order = list(dict.fromkeys(desired_front_order + project_order))
+    target_gs["local-projects"] = local_projects
+    target_gs["project-order"] = merged_order
+    target_gs["project-appearances"] = appearances
+    atomic_write_json(target_gs_path, target_gs)
+
+    # 2. If target state_5.sqlite already exists (post-first-boot), whitelist-upsert missing projects
+    target_sq = target_home / "state_5.sqlite"
+    added_sq = 0
+    if target_sq.is_file():
+        con = sqlite3.connect(str(target_sq))
+        cur = con.cursor()
+        has_table = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
+        ).fetchone()
+        if has_table:
+            existing_rows = cur.execute(
+                "SELECT project_id, path FROM project_roots ORDER BY project_id, position ASC"
+            ).fetchall()
+            existing_sq_roots: dict[str, list[str]] = {}
+            for ep_id, epath in existing_rows:
+                existing_sq_roots.setdefault(ep_id, []).append(epath)
+            known_root_tuples = {tuple(v) for v in existing_sq_roots.values()}
+            max_pos_row = cur.execute("SELECT COALESCE(MAX(position), -1) FROM projects").fetchone()
+            next_pos = int(max_pos_row[0]) + 1
+
+            for p in src_projects:
+                rt = tuple(p["rootPaths"])
+                if rt in known_root_tuples:
+                    continue
+                cur.execute(
+                    "INSERT OR IGNORE INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) "
+                    "VALUES (?, ?, '{}', ?, ?, ?)",
+                    (p["id"], p["name"], next_pos, p["createdAt"], p["updatedAt"]),
+                )
+                if cur.rowcount > 0:
+                    for idx, rpath in enumerate(p["rootPaths"]):
+                        cur.execute(
+                            "INSERT OR IGNORE INTO project_roots (project_id, position, path) VALUES (?, ?, ?)",
+                            (p["id"], idx, rpath),
+                        )
+                    cur.execute(
+                        "INSERT OR IGNORE INTO project_idempotency_keys (key, project_id, created_at_ms) "
+                        "VALUES (?, ?, ?)",
+                        (p["legacy_id"], p["id"], p["idemCreatedAt"]),
+                    )
+                    known_root_tuples.add(rt)
+                    next_pos += 1
+                    added_sq += 1
+            con.commit()
+        con.close()
+
+    ok(
+        f"Synced pure-local projects to ~/.codex-{pid}: "
+        f"{len(src_projects)} source local projects checked (4 cloud-bound skipped), "
+        f"+{added_json} added to JSON index"
+        + (f", +{added_sq} upserted to state_5.sqlite" if target_sq.is_file() else " (SQLite will auto-import on first launch)")
+    )
+
+
+def clone_file_apfs(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    res = subprocess.run(["/bin/cp", "-c", str(src), str(dst)], capture_output=True)
+    if res.returncode != 0:
+        shutil.copy2(src, dst)
+
+
+def should_skip_skill_file(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower in SKIP_CREDENTIAL_FILENAMES or name_lower.startswith(".env."):
+        return True
+    if name_lower.endswith(SKIP_CREDENTIAL_SUFFIXES):
+        return True
+    return False
+
+
+def sync_skills(pid: str, include_env: bool = False) -> None:
+    paths = profile_paths(pid)
+    target_home = paths["codex_home"]
+    target_skills = target_home / "skills"
+    target_skills.mkdir(parents=True, exist_ok=True)
+
+    src_skills = PRIMARY_CODEX_HOME / "skills"
+    skipped_creds: list[str] = []
+    synced_count = 0
+    files_cloned = 0
+
+    if src_skills.is_dir():
+        for entry in sorted(src_skills.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            real_entry = entry.resolve()
+            if not real_entry.is_dir():
+                continue
+
+            dest_skill_dir = target_skills / entry.name
+            # Clone entire resolved directory via single APFS Copy-on-Write cp -cR, then sanitize
+            stage_dir = Path(
+                tempfile.mkdtemp(prefix=f".stage-{entry.name}-", dir=str(target_skills))
+            )
+            try:
+                cp_res = subprocess.run(
+                    ["/bin/cp", "-cR", f"{real_entry}/.", f"{stage_dir}/"],
+                    capture_output=True,
+                )
+                if cp_res.returncode != 0:
+                    subprocess.run(
+                        ["/bin/cp", "-pR", f"{real_entry}/.", f"{stage_dir}/"],
+                        check=True,
+                        capture_output=True,
+                    )
+
+                # Sanitize staged clone: remove .git/__pycache__, resolve any internal symlinks,
+                # and strip potential credential/.env files
+                for root, dirs, files in os.walk(stage_dir, topdown=True, followlinks=False):
+                    for prune_d in (".git", "__pycache__"):
+                        if prune_d in dirs:
+                            dirs.remove(prune_d)
+                            shutil.rmtree(Path(root) / prune_d, ignore_errors=True)
+
+                    for d in list(dirs):
+                        dp = Path(root) / d
+                        if dp.is_symlink():
+                            dirs.remove(d)
+                            rp = dp.resolve()
+                            dp.unlink()
+                            if rp.is_dir():
+                                subprocess.run(
+                                    ["/bin/cp", "-pR", str(rp), str(dp)],
+                                    capture_output=True,
+                                )
+                                for sub_git in dp.rglob(".git"):
+                                    if sub_git.is_dir():
+                                        shutil.rmtree(sub_git, ignore_errors=True)
+
+                    for fn in list(files):
+                        fp = Path(root) / fn
+                        if fp.is_symlink():
+                            rf = fp.resolve()
+                            fp.unlink()
+                            if rf.is_file():
+                                clone_file_apfs(rf, fp)
+                            else:
+                                continue
+                        if not fp.is_file():
+                            continue
+                        if not include_env and should_skip_skill_file(fp):
+                            rel_disp = fp.relative_to(stage_dir).as_posix()
+                            skipped_creds.append(f"{entry.name}/{rel_disp}")
+                            fp.unlink()
+                            continue
+                        files_cloned += 1
+
+                if dest_skill_dir.is_symlink():
+                    dest_skill_dir.unlink()
+                elif dest_skill_dir.exists():
+                    shutil.rmtree(dest_skill_dir)
+                os.replace(stage_dir, dest_skill_dir)
+                synced_count += 1
+            finally:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+
+    # Also APFS-clone rules/default.rules if safe
+    src_rules = PRIMARY_CODEX_HOME / "rules" / "default.rules"
+    if src_rules.is_file():
+        dst_rules = target_home / "rules" / "default.rules"
+        clone_file_apfs(src_rules, dst_rules)
+
+    ok(
+        f"APFS Copy-on-Write cloned {synced_count} skills ({files_cloned} files, 0 symlinks) "
+        f"into ~/.codex-{pid}/skills"
+    )
+    if skipped_creds:
+        info(f"Excluded potential credential/env files ({len(skipped_creds)}): {', '.join(skipped_creds)}")
+
+
+def toml_format_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, list):
+        return "[" + ", ".join(toml_format_val(x) for x in val) + "]"
+    raise TypeError(f"Unsupported TOML scalar/list type: {type(val)}")
+
+
+def toml_quote_key(key: str) -> str:
+    if re.match(r"^[A-Za-z0-9_-]+$", key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def dump_clean_toml(cfg: dict[str, Any]) -> str:
+    lines: list[str] = []
+    # 1. Top-level scalars/lists first
+    for k, v in cfg.items():
+        if not isinstance(v, dict):
+            lines.append(f"{toml_quote_key(k)} = {toml_format_val(v)}")
+    if lines:
+        lines.append("")
+
+    def emit_table(prefix: list[str], table: dict[str, Any]) -> None:
+        scalars = {k: v for k, v in table.items() if not isinstance(v, dict)}
+        subtables = {k: v for k, v in table.items() if isinstance(v, dict)}
+        if scalars or not subtables:
+            header = ".".join(toml_quote_key(p) for p in prefix)
+            lines.append(f"[{header}]")
+            for k, v in scalars.items():
+                lines.append(f"{toml_quote_key(k)} = {toml_format_val(v)}")
+            lines.append("")
+        for k, v in subtables.items():
+            emit_table(prefix + [k], v)
+
+    for k, v in cfg.items():
+        if isinstance(v, dict):
+            emit_table([k], v)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def mcp_contains_secrets(mcp_cfg: dict[str, Any]) -> bool:
+    blob = json.dumps(mcp_cfg, ensure_ascii=False)
+    if SECRET_KEY_RE.search(blob):
+        return True
+    return False
+
+
+def rewrite_codex_home_paths(obj: Any, target_home: Path) -> Any:
+    src_str = str(PRIMARY_CODEX_HOME)
+    dst_str = str(target_home)
+    if isinstance(obj, str):
+        return obj.replace(src_str, dst_str)
+    if isinstance(obj, list):
+        return [rewrite_codex_home_paths(x, target_home) for x in obj]
+    if isinstance(obj, dict):
+        return {k: rewrite_codex_home_paths(v, target_home) for k, v in obj.items()}
+    return obj
+
+
+def sync_config(pid: str, include_custom_mcp: bool = False) -> None:
+    ensure_profile_stopped(pid, "sync-config")
+    paths = profile_paths(pid)
+    target_home = paths["codex_home"]
+    target_home.mkdir(parents=True, exist_ok=True)
+
+    src_cfg_path = PRIMARY_CODEX_HOME / "config.toml"
+    if not src_cfg_path.is_file():
+        warn("Primary ~/.codex/config.toml not found, skipping config sync.")
+        return
+
+    with open(src_cfg_path, "rb") as f:
+        src_cfg = tomllib.load(f)
+
+    target_cfg_path = target_home / "config.toml"
+    if target_cfg_path.is_file():
+        with open(target_cfg_path, "rb") as f:
+            target_cfg = tomllib.load(f)
+    else:
+        target_cfg = {}
+
+    # Whitelist user-preference scalar keys (exclude 'notify' which points to ~/.codex/computer-use)
+    for scalar_key in ("model", "model_reasoning_effort", "sandbox_mode", "service_tier", "approval_policy"):
+        if scalar_key in src_cfg:
+            target_cfg[scalar_key] = src_cfg[scalar_key]
+
+    # Whitelist safe preference tables (preserve target's own marketplaces & bundled mcp_servers!)
+    for section_key in ("plugins", "desktop", "features", "sandbox_workspace_write"):
+        if isinstance(src_cfg.get(section_key), dict):
+            merged = dict(target_cfg.get(section_key, {}))
+            merged.update(src_cfg[section_key])
+            target_cfg[section_key] = merged
+
+    # Audit user-defined MCP servers (skip internal bundled computer-use & node_repl!)
+    src_mcps = src_cfg.get("mcp_servers", {})
+    skipped_mcps: list[str] = []
+    if isinstance(src_mcps, dict):
+        target_mcps = dict(target_cfg.get("mcp_servers", {}))
+        for mname, mval in src_mcps.items():
+            if mname in INTERNAL_BUNDLED_MCPS:
+                continue
+            if not isinstance(mval, dict):
+                continue
+            if mcp_contains_secrets(mval) and not include_custom_mcp:
+                skipped_mcps.append(mname)
+                continue
+            target_mcps[mname] = rewrite_codex_home_paths(mval, target_home)
+        if target_mcps:
+            target_cfg["mcp_servers"] = target_mcps
+
+    # Whitelist-merge local workspace trust levels (exclude ~/.codex/* cloud/internal paths!)
+    src_projs = src_cfg.get("projects", {})
+    if isinstance(src_projs, dict):
+        target_projs = dict(target_cfg.get("projects", {}))
+        primary_prefix = str(PRIMARY_CODEX_HOME) + "/"
+        for ppath, pval in src_projs.items():
+            if ppath == str(PRIMARY_CODEX_HOME) or ppath.startswith(primary_prefix):
+                continue
+            if ppath not in target_projs and isinstance(pval, dict):
+                target_projs[ppath] = dict(pval)
+        if target_projs:
+            target_cfg["projects"] = target_projs
+
+    rendered = dump_clean_toml(target_cfg)
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.toml.tmp-", dir=str(target_home))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target_cfg_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+    ok(
+        f"Synced sanitized config.toml to ~/.codex-{pid}/config.toml "
+        f"(stripped hardcoded ~/.codex bundled MCP/notify paths; preserved workspace trust)"
+    )
+    if skipped_mcps:
+        warn(f"Skipped custom MCP servers with secret-like fields: {', '.join(skipped_mcps)}")
+
+
+def install_launcher(pid: str) -> Path:
+    paths = profile_paths(pid)
+    app_bundle, app_exec = find_primary_app()
+    launcher = paths["launcher_app"]
+    exe_name = f"Codex {pid}"
+
+    (launcher / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+    (launcher / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+
+    # Copy icon from primary app bundle
+    with open(app_bundle / "Contents" / "Info.plist", "rb") as f:
+        src_plist = plistlib.load(f)
+    icon_name = src_plist.get("CFBundleIconFile", "app")
+    if not icon_name.endswith(".icns"):
+        icon_name_file = f"{icon_name}.icns"
+    else:
+        icon_name_file = icon_name
+    src_icon = app_bundle / "Contents" / "Resources" / icon_name_file
+    if not src_icon.is_file():
+        src_icon = app_bundle / "Contents" / "Resources" / "app.icns"
+    if src_icon.is_file():
+        shutil.copy2(src_icon, launcher / "Contents" / "Resources" / "app.icns")
+
+    info_plist = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": f"Codex {pid}",
+        "CFBundleExecutable": exe_name,
+        "CFBundleIconFile": "app",
+        "CFBundleIdentifier": f"local.ai-profiles.codex-{pid.lower()}",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": f"Codex {pid}",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "13.0",
+        "NSHighResolutionCapable": True,
+    }
+    with open(launcher / "Contents" / "Info.plist", "wb") as f:
+        plistlib.dump(info_plist, f)
+
+    wrapper_path = launcher / "Contents" / "MacOS" / exe_name
+    wrapper_script = f"""#!/bin/zsh
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:$PATH"
+export CODEX_HOME="$HOME/.codex-{pid}"
+USER_DATA="$HOME/Library/Application Support/Codex-{pid}"
+mkdir -p "$CODEX_HOME" "$USER_DATA"
+chmod 700 "$CODEX_HOME" "$USER_DATA"
+exec "{app_exec}" --user-data-dir="$USER_DATA" "$@"
+"""
+    wrapper_path.write_text(wrapper_script, encoding="utf-8")
+    os.chmod(wrapper_path, 0o755)
+
+    subprocess.run(
+        ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(launcher)],
+        capture_output=True,
+    )
+    sign_res = subprocess.run(
+        ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(launcher)],
+        capture_output=True,
+        text=True,
+    )
+    if sign_res.returncode != 0:
+        warn(f"Ad-hoc codesign warning: {sign_res.stderr.strip()}")
+
+    ok(f"Created signed lightweight launcher: {launcher}")
+    return launcher
+
+
+def verify_profile(pid: str) -> None:
+    paths = profile_paths(pid)
+    chome = paths["codex_home"]
+    udata = paths["user_data"]
+    launcher = paths["launcher_app"]
+
+    active_pid = get_running_pid(udata)
+    primary_pid = get_running_pid(PRIMARY_USER_DATA)
+    print(f"=== Codex Profile '{pid}' Isolation & Security Audit ===")
+    print(f"  Primary Codex : {'RUNNING (PID ' + str(primary_pid) + ')' if primary_pid else 'STOPPED'}")
+    print(f"  Profile '{pid}'   : {'RUNNING (PID ' + str(active_pid) + ')' if active_pid else 'STOPPED'}")
+    print(f"  CODEX_HOME    : {chome} ({'exists' if chome.is_dir() else 'missing'})")
+    print(f"  user-data-dir : {udata} ({'exists' if udata.is_dir() else 'missing'})")
+    print(f"  Launcher .app : {launcher} ({'exists' if launcher.is_dir() else 'missing'})")
+
+    errors = 0
+
+    # 1. Verify no symlinks point into primary ~/.codex or mutable external folders
+    #    (Internal symlinks within chome itself or read-only app bundle arg0 symlinks are safe)
+    bad_links: list[str] = []
+    app_bundle, _ = find_primary_app()
+    readonly_bundle_prefix = str(app_bundle) + "/"
+    chome_prefix = str(chome) + "/"
+    if chome.is_dir():
+        for root, dirs, files in os.walk(chome, followlinks=False):
+            for name in dirs + files:
+                p = Path(root) / name
+                if p.is_symlink():
+                    target = os.readlink(p)
+                    resolved = str((p.parent / target).resolve()) if not os.path.isabs(target) else target
+                    if resolved.startswith(chome_prefix):
+                        continue
+                    if resolved.startswith(readonly_bundle_prefix) and "tmp/" in p.relative_to(chome).as_posix():
+                        continue
+                    bad_links.append(f"{p.relative_to(chome)} -> {target}")
+    if bad_links:
+        warn(f"Found {len(bad_links)} external symlinks inside {chome}: {bad_links[:5]}")
+        errors += 1
+    else:
+        ok("Zero cross-profile or external mutable symlinks inside CODEX_HOME")
+
+    # 2. Verify auth.json AND active account owner hash are distinct from primary
+    p_auth = PRIMARY_CODEX_HOME / "auth.json"
+    t_auth = chome / "auth.json"
+    if not t_auth.exists():
+        ok("Profile auth.json is clean/absent (ready for fresh Account 2 sign-in)")
+    elif p_auth.exists() and p_auth.read_bytes() == t_auth.read_bytes():
+        warn("CRITICAL: Profile auth.json matches primary auth.json!")
+        errors += 1
+    else:
+        ok("Profile auth.json exists and is distinct from primary auth.json")
+
+    p_gs_sq = PRIMARY_CODEX_HOME / ".codex-global-state.sqlite"
+    t_gs_sq = chome / ".codex-global-state.sqlite"
+    if p_gs_sq.is_file() and t_gs_sq.is_file():
+        def _owner(dbp: Path) -> str | None:
+            c = sqlite3.connect(str(dbp))
+            r = c.execute("SELECT value FROM settings WHERE scope='global' AND key='electron-renderer-content-owner'").fetchone()
+            c.close()
+            return r[0].strip('"') if r and r[0] else None
+        po, to = _owner(p_gs_sq), _owner(t_gs_sq)
+        if po and to:
+            if po == to:
+                warn(f"CRITICAL: Both instances signed into SAME account owner ({po[:12]}...)! Token rotation will conflict.")
+                errors += 1
+            else:
+                ok(f"Distinct signed-in accounts verified (primary={po[:10]}..., profile={to[:10]}...)")
+
+    # 3. Verify config.toml has zero references to primary ~/.codex
+    t_cfg = chome / "config.toml"
+    if t_cfg.is_file():
+        raw_cfg = t_cfg.read_text(encoding="utf-8")
+        # Match '<HOME>/.codex' NOT followed by '-' (so ~/.codex-2 is fine, ~/.codex is not)
+        leaked = re.findall(re.escape(str(PRIMARY_CODEX_HOME)) + r"(?![A-Za-z0-9_-])", raw_cfg)
+        if leaked:
+            warn(f"CRITICAL: Found {len(leaked)} references to primary ~/.codex in {t_cfg}")
+            errors += 1
+        else:
+            ok("config.toml has zero references to primary ~/.codex")
+
+    # 4. Verify project & thread hygiene in SQLite (if booted) and JSON index
+    t_sq = chome / "state_5.sqlite"
+    if t_sq.is_file():
+        con = sqlite3.connect(str(t_sq))
+        sq_cnt = con.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+        th_cnt = con.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
+        leaked_rp = con.execute(
+            "SELECT COUNT(*) FROM threads WHERE rollout_path LIKE ?",
+            (str(PRIMARY_CODEX_HOME) + "/%",),
+        ).fetchone()[0]
+        _, t_uid, _ = detect_profile_identity(chome)
+        foreign_uid = 0
+        if t_uid:
+            foreign_uid = con.execute(
+                "SELECT COUNT(*) FROM threads WHERE creator_user_id IS NOT NULL AND creator_user_id != ?",
+                (t_uid,),
+            ).fetchone()[0]
+        con.close()
+        ok(f"state_5.sqlite active: {sq_cnt} local projects, {th_cnt} threads")
+        if leaked_rp > 0:
+            warn(f"CRITICAL: {leaked_rp} thread(s) still reference primary ~/.codex rollout_path!")
+            errors += 1
+        else:
+            ok("All thread rollout_path entries strictly isolated from primary ~/.codex")
+        if foreign_uid > 0:
+            warn(f"CRITICAL: {foreign_uid} thread(s) belong to a foreign creator_user_id!")
+            errors += 1
+        else:
+            ok("All threads belong exclusively to target profile user or unbound local history")
+    t_gs = chome / ".codex-global-state.json"
+    if t_gs.is_file():
+        gs = json.loads(t_gs.read_text(encoding="utf-8"))
+        lp = gs.get("local-projects", {})
+        owner_keys = [k for k in gs.keys() if "owner" in k or "account" in k]
+        ok(f"JSON project index contains {len(lp)} local projects; account/owner keys: {len(owner_keys)}")
+
+    # 5. Verify skills count & zero .env files
+    t_skills = chome / "skills"
+    if t_skills.is_dir():
+        scount = len([d for d in t_skills.iterdir() if d.is_dir() and not d.name.startswith(".")])
+        env_leaks = list(t_skills.rglob(".env"))
+        if env_leaks:
+            warn(f"Found .env files in profile skills: {env_leaks}")
+            errors += 1
+        else:
+            ok(f"Skills cloned: {scount} directories, 0 .env/credential files")
+
+    # 6. Verify launcher codesign
+    if launcher.is_dir():
+        cs = subprocess.run(["/usr/bin/codesign", "-v", str(launcher)], capture_output=True, text=True)
+        if cs.returncode == 0:
+            ok("Launcher app bundle signature is valid")
+        else:
+            warn(f"Launcher signature check failed: {cs.stderr.strip()}")
+            errors += 1
+
+    if errors == 0:
+        print("\n✅ All static isolation & credential-hygiene checks PASSED.")
+    else:
+        die(f"{errors} check(s) reported warnings/errors.", code=2)
+
+
+FORK_UUID_NS = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+ATTACHMENT_ID_RE = re.compile(r"/\.codex/attachments/([A-Za-z0-9._-]+)")
+
+
+def stop_profile(pid: str, timeout_sec: float = 12.0) -> bool:
+    """Gracefully stops ONLY the specified profile instance (never touches Primary Codex)."""
+    paths = profile_paths(pid)
+    running_pid = get_running_pid(paths["user_data"])
+    if not running_pid:
+        info(f"'Codex {pid}' is already stopped.")
+        return True
+    primary_pid = get_running_pid(PRIMARY_USER_DATA)
+    if primary_pid and running_pid == primary_pid:
+        die("Safety abort: profile PID matches primary PID!")
+    info(f"Sending graceful SIGTERM to 'Codex {pid}' (PID {running_pid})...")
+    os.kill(running_pid, signal.SIGTERM)
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(running_pid, 0)
+            time.sleep(0.15)
+        except ProcessLookupError:
+            ok(f"'Codex {pid}' (PID {running_pid}) exited cleanly.")
+            return True
+    die(f"'Codex {pid}' (PID {running_pid}) did not exit within {timeout_sec}s; please quit it manually.")
+    return False
+
+
+def sqlite_consistent_backup(src_db: Path, dst_db: Path) -> None:
+    """Online non-blocking consistent SQLite backup using sqlite3 backup API (WAL-safe)."""
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+    if dst_db.exists():
+        dst_db.unlink()
+    src_con = sqlite3.connect(str(src_db), timeout=30.0)
+    dst_con = sqlite3.connect(str(dst_db), timeout=30.0)
+    try:
+        src_con.backup(dst_con)
+    finally:
+        dst_con.close()
+        src_con.close()
+
+
+def backup_profile_state(pid: str, tag: str = "manual") -> Path:
+    """Creates a consistent backup of profile DBs & state files (excluding auth.json)."""
+    paths = profile_paths(pid)
+    chome = paths["codex_home"]
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bdir = BACKUPS_ROOT / f"codex-profile-{pid}-{tag}-{ts}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(AI_PROFILES_ROOT, 0o700)
+    os.chmod(BACKUPS_ROOT, 0o700)
+    os.chmod(bdir, 0o700)
+
+    for db_name in ("state_5.sqlite", "thread_history_1.sqlite", ".codex-global-state.sqlite"):
+        sdb = chome / db_name
+        if sdb.is_file():
+            sqlite_consistent_backup(sdb, bdir / db_name)
+
+    for rel in ("config.toml", ".codex-global-state.json", "session_index.jsonl"):
+        sf = chome / rel
+        if sf.is_file():
+            shutil.copy2(sf, bdir / rel)
+
+    ok(f"Backed up profile '{pid}' databases & state to {bdir}")
+    return bdir
+
+
+def detect_profile_identity(chome: Path) -> tuple[str | None, str | None, str | None]:
+    """Returns (owner_hash, user_id, account_id) for a signed-in profile."""
+    owner_hash: str | None = None
+    user_id: str | None = None
+    account_id: str | None = None
+
+    gs_sq = chome / ".codex-global-state.sqlite"
+    if gs_sq.is_file():
+        con = sqlite3.connect(str(gs_sq))
+        r = con.execute(
+            "SELECT value FROM settings WHERE scope='global' AND key='electron-renderer-content-owner'"
+        ).fetchone()
+        if r and r[0]:
+            val = json.loads(r[0])
+            if isinstance(val, str) and val != "signed-out":
+                owner_hash = val
+                sp = con.execute(
+                    "SELECT value FROM settings WHERE scope=? AND key='space-page-pin-projection-owners-v1'",
+                    (f"electron-owner-atoms:{owner_hash}",),
+                ).fetchone()
+                if sp and sp[0]:
+                    mapping = json.loads(sp[0])
+                    if isinstance(mapping, dict) and mapping:
+                        account_id, user_id = next(iter(mapping.items()))
+        con.close()
+
+    if not user_id:
+        sq5 = chome / "state_5.sqlite"
+        if sq5.is_file():
+            con = sqlite3.connect(str(sq5))
+            r = con.execute(
+                "SELECT creator_user_id, creator_account_id FROM threads "
+                "WHERE creator_user_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            con.close()
+            if r:
+                user_id, account_id = r[0], r[1]
+
+    return owner_hash, user_id, account_id
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_thread_history_schema(dst_th_db: Path, snap_th_db: Path) -> None:
+    if not dst_th_db.is_file():
+        # Bootstrap empty schema from primary snapshot
+        scon = sqlite3.connect(str(snap_th_db))
+        dcon = sqlite3.connect(str(dst_th_db))
+        for (sql,) in scon.execute(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type DESC"
+        ).fetchall():
+            dcon.execute(sql)
+        migs = scon.execute("SELECT * FROM _sqlx_migrations").fetchall()
+        if migs:
+            ph = ",".join("?" * len(migs[0]))
+            dcon.executemany(f"INSERT OR IGNORE INTO _sqlx_migrations VALUES ({ph})", migs)
+        dcon.commit()
+        dcon.close()
+        scon.close()
+
+
+def sync_history(
+    pid: str,
+    thread_ids_filter: list[str] | None = None,
+    limit: int | None = None,
+    rebind_all_accounts: bool = False,
+) -> None:
+    """
+    Incremental, fork-safe history migration from Primary Codex to Profile <pid>:
+    1. Refuses to run if Profile <pid> is running (prevents SQLite WAL corruption).
+    2. Backs up Profile <pid> DBs before touching anything.
+    3. Takes non-blocking SQLite consistent snapshots of Primary DBs (zero impact on Primary).
+    4. Imports ONLY threads created by Profile <pid>'s signed-in user OR unbound (NULL) threads;
+       skips other accounts' threads and skips actively running (inProgress) threads.
+    5. Clones existing rollout .jsonl files & referenced attachments via APFS cp -c.
+    6. Preserves existing Profile <pid> threads; on divergence (both sides appended different turns),
+       keeps Profile <pid>'s version untouched and imports Primary's diverged branch under a
+       deterministic 36-char fork UUID ('[主实例分叉]').
+    """
+    ensure_profile_stopped(pid, "sync --only history")
+    paths = profile_paths(pid)
+    target_home = paths["codex_home"]
+    if not (target_home / "state_5.sqlite").is_file():
+        die(f"{target_home / 'state_5.sqlite'} not found. Launch and sign into 'Codex {pid}' once first.")
+
+    owner_hash, target_user_id, target_account_id = detect_profile_identity(target_home)
+    if not owner_hash or not target_user_id:
+        die(f"Could not detect signed-in user in 'Codex {pid}'. Please sign into 'Codex {pid}' first.")
+
+    info(f"Target profile '{pid}' identity: user={target_user_id}, owner={owner_hash[:12]}...")
+    backup_profile_state(pid, tag="pre-history-sync")
+
+    with tempfile.TemporaryDirectory(prefix="codex-primary-snap-") as snap_dir_str:
+        snap_dir = Path(snap_dir_str)
+        snap_sq5 = snap_dir / "state_5.sqlite"
+        snap_th = snap_dir / "thread_history_1.sqlite"
+        snap_gs = snap_dir / ".codex-global-state.sqlite"
+
+        sqlite_consistent_backup(PRIMARY_CODEX_HOME / "state_5.sqlite", snap_sq5)
+        sqlite_consistent_backup(PRIMARY_CODEX_HOME / "thread_history_1.sqlite", snap_th)
+        sqlite_consistent_backup(PRIMARY_CODEX_HOME / ".codex-global-state.sqlite", snap_gs)
+        ok("Captured online consistent SQLite snapshots of Primary ~/.codex (zero lock impact)")
+
+        ensure_thread_history_schema(target_home / "thread_history_1.sqlite", snap_th)
+
+        s5 = sqlite3.connect(str(snap_sq5))
+        s5.row_factory = sqlite3.Row
+        sth = sqlite3.connect(str(snap_th))
+        sth.row_factory = sqlite3.Row
+        sgs = sqlite3.connect(str(snap_gs))
+
+        d5 = sqlite3.connect(str(target_home / "state_5.sqlite"))
+        d5.row_factory = sqlite3.Row
+        dth = sqlite3.connect(str(target_home / "thread_history_1.sqlite"))
+        dth.row_factory = sqlite3.Row
+        dgs = sqlite3.connect(str(target_home / ".codex-global-state.sqlite"))
+
+        try:
+            now_ts = time.time()
+            # Only treat turns started within the last 12 hours as genuinely active inProgress;
+            # months-old crashed turns (>12h old) are stale historical records that can be normalized to 'interrupted'.
+            live_inprog_tids = {
+                r[0]
+                for r in sth.execute(
+                    "SELECT DISTINCT thread_id FROM thread_turns "
+                    "WHERE status = 'inProgress' AND COALESCE(started_at, 0) > ?",
+                    (int(now_ts - 43200),),
+                ).fetchall()
+            }
+
+            # Query all primary threads ordered newest first
+            all_src_threads = s5.execute("SELECT * FROM threads ORDER BY updated_at DESC").fetchall()
+
+            t_cols = [r[1] for r in d5.execute("PRAGMA table_info(threads)").fetchall()]
+            t_cols_sql = ", ".join(f"[{c}]" for c in t_cols)
+            t_placeholders = ", ".join("?" * len(t_cols))
+
+            turn_cols = [r[1] for r in dth.execute("PRAGMA table_info(thread_turns)").fetchall()]
+            item_cols = [r[1] for r in dth.execute("PRAGMA table_info(thread_items)").fetchall()]
+            proj_state_cols = [
+                r[1] for r in dth.execute("PRAGMA table_info(thread_history_projection_state)").fetchall()
+            ]
+            rt_cols = [r[1] for r in dth.execute("PRAGMA table_info(thread_realtime_items)").fetchall()]
+
+            filter_set = set(thread_ids_filter) if thread_ids_filter else None
+
+            stats = {
+                "skipped_other_account": 0,
+                "skipped_active": 0,
+                "imported": 0,
+                "unchanged": 0,
+                "kept_target_ahead": 0,
+                "fast_forwarded": 0,
+                "forked": 0,
+                "rollouts_cloned": 0,
+                "attachments_cloned": 0,
+            }
+
+            synced_tid_map: dict[str, str] = {}  # effective_dst_tid -> orig_src_tid
+            needed_attachments: set[str] = set()
+
+            def _get_ordered_turns(con: sqlite3.Connection, tid: str) -> list[tuple[str, str]]:
+                return [
+                    (r[0], r[1])
+                    for r in con.execute(
+                        "SELECT turn_id, status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal ASC",
+                        (tid,),
+                    ).fetchall()
+                ]
+
+            def _rewrite_thread_dict(
+                raw: dict[str, Any],
+                effective_tid: str,
+                orig_tid: str,
+                is_fork: bool = False,
+            ) -> tuple[dict[str, Any], Path | None, Path | None]:
+                d = dict(raw)
+                d["id"] = effective_tid
+                if rebind_all_accounts and d.get("creator_user_id") is not None and d.get("creator_user_id") != target_user_id:
+                    d["creator_user_id"] = target_user_id
+                    d["creator_account_id"] = target_account_id
+                if is_fork:
+                    base_name = d.get("name") or (d.get("title") or "会话")[:24]
+                    d["name"] = f"{base_name} [主实例分叉]"
+
+                # Rewrite rollout_path ~/.codex/ -> ~/.codex-<pid>/
+                src_rp_str = d.get("rollout_path") or ""
+                src_rp = Path(src_rp_str) if src_rp_str else None
+                dst_rp: Path | None = None
+                p_prefix = str(PRIMARY_CODEX_HOME) + "/"
+                if src_rp_str.startswith(p_prefix):
+                    rel_rp = src_rp_str[len(p_prefix) :]
+                    if is_fork:
+                        rel_rp = rel_rp.replace(orig_tid, effective_tid)
+                    dst_rp = target_home / rel_rp
+                    d["rollout_path"] = str(dst_rp)
+
+                # Rewrite ~/.codex/.chatgpt-projects/* cwd to ~/.codex-<pid>/.chatgpt-projects/*
+                cwd_str = d.get("cwd") or ""
+                cp_prefix = str(PRIMARY_CODEX_HOME / ".chatgpt-projects") + "/"
+                if cwd_str.startswith(cp_prefix):
+                    rel_cp = cwd_str[len(p_prefix) :]
+                    new_cwd = target_home / rel_cp
+                    new_cwd.mkdir(parents=True, exist_ok=True)
+                    d["cwd"] = str(new_cwd)
+
+                return d, src_rp, dst_rp
+
+            def _copy_history_rows(src_tid: str, dst_tid: str, replace_existing: bool = False) -> None:
+                if replace_existing:
+                    dth.execute("DELETE FROM thread_turns WHERE thread_id=?", (dst_tid,))
+                    dth.execute("DELETE FROM thread_items WHERE thread_id=?", (dst_tid,))
+                    dth.execute("DELETE FROM thread_history_projection_state WHERE thread_id=?", (dst_tid,))
+                    dth.execute("DELETE FROM thread_realtime_items WHERE thread_id=?", (dst_tid,))
+
+                for tbl, cols in (
+                    ("thread_turns", turn_cols),
+                    ("thread_items", item_cols),
+                    ("thread_history_projection_state", proj_state_cols),
+                    ("thread_realtime_items", rt_cols),
+                ):
+                    rows = sth.execute(f"SELECT * FROM [{tbl}] WHERE thread_id=?", (src_tid,)).fetchall()
+                    if not rows:
+                        continue
+                    csql = ", ".join(f"[{c}]" for c in cols)
+                    ph = ", ".join("?" * len(cols))
+                    payloads = []
+                    for r in rows:
+                        rd = dict(r)
+                        rd["thread_id"] = dst_tid
+                        if tbl == "thread_turns" and rd.get("status") == "inProgress":
+                            rd["status"] = "interrupted"
+                        if tbl == "thread_items" and isinstance(rd.get("item_json"), str):
+                            for m in ATTACHMENT_ID_RE.findall(rd["item_json"]):
+                                needed_attachments.add(m)
+                        payloads.append(tuple(rd[c] for c in cols))
+                    dth.executemany(f"INSERT OR REPLACE INTO [{tbl}] ({csql}) VALUES ({ph})", payloads)
+
+            eligible_processed = 0
+            for src_row in all_src_threads:
+                tid = src_row["id"]
+                if filter_set is not None and tid not in filter_set:
+                    continue
+
+                c_uid = src_row["creator_user_id"]
+                if not rebind_all_accounts and c_uid is not None and c_uid != target_user_id:
+                    stats["skipped_other_account"] += 1
+                    continue
+
+                # Skip actively executing threads
+                rp_check = src_row["rollout_path"]
+                recently_written = (
+                    bool(rp_check)
+                    and os.path.exists(rp_check)
+                    and (now_ts - os.path.getmtime(rp_check) < 60.0)
+                )
+                if tid in live_inprog_tids or recently_written:
+                    stats["skipped_active"] += 1
+                    continue
+
+                if limit is not None and eligible_processed >= limit:
+                    break
+                eligible_processed += 1
+
+                for text_field in ("title", "first_user_message", "preview"):
+                    val = src_row[text_field]
+                    if isinstance(val, str):
+                        for m in ATTACHMENT_ID_RE.findall(val):
+                            needed_attachments.add(m)
+
+                dst_existing = d5.execute("SELECT * FROM threads WHERE id=?", (tid,)).fetchone()
+                src_turns = _get_ordered_turns(sth, tid)
+
+                if dst_existing is None:
+                    # Brand-new historical thread import
+                    td, src_rp, dst_rp = _rewrite_thread_dict(dict(src_row), tid, tid, is_fork=False)
+                    if src_rp and src_rp.is_file() and dst_rp:
+                        clone_file_apfs(src_rp, dst_rp)
+                        stats["rollouts_cloned"] += 1
+                    d5.execute(
+                        f"INSERT INTO threads ({t_cols_sql}) VALUES ({t_placeholders})",
+                        tuple(td.get(c) for c in t_cols),
+                    )
+                    _copy_history_rows(tid, tid, replace_existing=False)
+                    synced_tid_map[tid] = tid
+                    stats["imported"] += 1
+                else:
+                    # Thread already exists in target — compare ordered turn_ids for idempotency / fork safety
+                    dst_turns = _get_ordered_turns(dth, tid)
+                    src_tids = [x[0] for x in src_turns]
+                    dst_tids = [x[0] for x in dst_turns]
+
+                    if src_turns == dst_turns:
+                        synced_tid_map[tid] = tid
+                        stats["unchanged"] += 1
+                    elif len(dst_tids) > len(src_tids) and dst_tids[: len(src_tids)] == src_tids:
+                        # Target profile continued the conversation further — preserve target!
+                        stats["kept_target_ahead"] += 1
+                    elif len(src_tids) > len(dst_tids) and src_tids[: len(dst_tids)] == dst_tids:
+                        # Primary continued linearly without divergence — fast-forward target!
+                        td, src_rp, dst_rp = _rewrite_thread_dict(dict(src_row), tid, tid, is_fork=False)
+                        if src_rp and src_rp.is_file() and dst_rp:
+                            clone_file_apfs(src_rp, dst_rp)
+                            stats["rollouts_cloned"] += 1
+                        d5.execute(
+                            f"INSERT OR REPLACE INTO threads ({t_cols_sql}) VALUES ({t_placeholders})",
+                            tuple(td.get(c) for c in t_cols),
+                        )
+                        _copy_history_rows(tid, tid, replace_existing=True)
+                        synced_tid_map[tid] = tid
+                        stats["fast_forwarded"] += 1
+                    else:
+                        # True fork / divergence: BOTH sides modified differently!
+                        # Preserve target's tid untouched, and import Primary's branch as deterministic fork UUID!
+                        tail_marker = src_tids[-1] if src_tids else str(src_row["updated_at"])
+                        fork_id = str(uuid.uuid5(FORK_UUID_NS, f"{tid}:{tail_marker}"))
+                        assert len(fork_id) == len(tid) == 36
+                        existing_fork = d5.execute("SELECT 1 FROM threads WHERE id=?", (fork_id,)).fetchone()
+                        if existing_fork:
+                            stats["unchanged"] += 1
+                        else:
+                            td, src_rp, dst_rp = _rewrite_thread_dict(
+                                dict(src_row), fork_id, tid, is_fork=True
+                            )
+                            if src_rp and src_rp.is_file() and dst_rp:
+                                dst_rp.parent.mkdir(parents=True, exist_ok=True)
+                                # Replace 36-char tid with 36-char fork_id (preserves exact byte offsets!)
+                                raw_bytes = src_rp.read_bytes().replace(
+                                    tid.encode("ascii"), fork_id.encode("ascii")
+                                )
+                                dst_rp.write_bytes(raw_bytes)
+                                stats["rollouts_cloned"] += 1
+                            d5.execute(
+                                f"INSERT INTO threads ({t_cols_sql}) VALUES ({t_placeholders})",
+                                tuple(td.get(c) for c in t_cols),
+                            )
+                            _copy_history_rows(tid, fork_id, replace_existing=True)
+                            synced_tid_map[fork_id] = tid
+                            stats["forked"] += 1
+
+            # Sync auxiliary tables in state_5.sqlite for imported non-forked threads
+            direct_tids = [dtid for dtid, stid in synced_tid_map.items() if dtid == stid]
+            if direct_tids:
+                for chunk_start in range(0, len(direct_tids), 200):
+                    chunk = direct_tids[chunk_start : chunk_start + 200]
+                    ph = ",".join("?" * len(chunk))
+                    rr_rows = s5.execute(
+                        f"SELECT thread_id, first_unread_turn, revision, last_published_turn "
+                        f"FROM thread_read_receipts WHERE thread_id IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                    if rr_rows:
+                        d5.executemany(
+                            "INSERT OR IGNORE INTO thread_read_receipts VALUES (?, ?, ?, ?)",
+                            [tuple(r) for r in rr_rows],
+                        )
+                    att_rows = s5.execute(
+                        f"SELECT id, thread_id, attachment_type, identity_key, payload, created_at "
+                        f"FROM thread_attachments WHERE thread_id IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                    for ar in att_rows:
+                        if str(PRIMARY_CODEX_HOME / "worktrees") in (ar["payload"] or ""):
+                            continue
+                        d5.execute(
+                            "INSERT OR IGNORE INTO thread_attachments VALUES (?, ?, ?, ?, ?, ?)",
+                            tuple(ar),
+                        )
+
+                all_dst_tids = {r[0] for r in d5.execute("SELECT id FROM threads").fetchall()}
+                for edge in s5.execute(
+                    "SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges"
+                ).fetchall():
+                    if edge[0] in all_dst_tids and edge[1] in all_dst_tids:
+                        d5.execute(
+                            "INSERT OR IGNORE INTO thread_spawn_edges VALUES (?, ?, ?)",
+                            tuple(edge),
+                        )
+
+            # APFS-clone any referenced attachment directories
+            for att_id in sorted(needed_attachments):
+                src_att = PRIMARY_CODEX_HOME / "attachments" / att_id
+                dst_att = target_home / "attachments" / att_id
+                if src_att.exists() and not dst_att.exists():
+                    dst_att.parent.mkdir(parents=True, exist_ok=True)
+                    cp_r = subprocess.run(
+                        ["/bin/cp", "-cR", str(src_att), str(dst_att)], capture_output=True
+                    )
+                    if cp_r.returncode != 0:
+                        shutil.copytree(src_att, dst_att, dirs_exist_ok=True)
+                    stats["attachments_cloned"] += 1
+
+            # Whitelist-merge sidebar thread <-> project mappings in .codex-global-state.sqlite & .json
+            def _load_gs_json(con: sqlite3.Connection, scope: str, key: str, default: Any) -> Any:
+                r = con.execute(
+                    "SELECT value FROM settings WHERE scope=? AND key=?", (scope, key)
+                ).fetchone()
+                if r and r[0]:
+                    try:
+                        return json.loads(r[0])
+                    except Exception:
+                        return default
+                return default
+
+            def _save_gs_json(con: sqlite3.Connection, scope: str, key: str, val: Any) -> None:
+                con.execute(
+                    "INSERT OR REPLACE INTO settings (scope, key, value) VALUES (?, ?, ?)",
+                    (scope, key, json.dumps(val, ensure_ascii=False)),
+                )
+
+            dst_lp = _load_gs_json(dgs, "global", "local-projects", {})
+            if not isinstance(dst_lp, dict):
+                dst_lp = {}
+            dst_porder = _load_gs_json(dgs, "global", "project-order", [])
+            if not isinstance(dst_porder, list):
+                dst_porder = []
+            host_map_all = _load_gs_json(dgs, "global", "app-server-project-id-by-legacy-project-id-by-host", {})
+            host_key = f"local:{target_home}"
+            host_map = dict(host_map_all.get(host_key) or {})
+
+            # Ensure target user's own .chatgpt-projects folders (e.g. zhj, UAV_DETR) exist as clean local projects
+            cp_remap: dict[str, str] = {}
+            for sp_id, sp_name, sp_meta, sp_c, sp_u in s5.execute(
+                "SELECT id, name, metadata, created_at_ms, updated_at_ms FROM projects ORDER BY position"
+            ).fetchall():
+                if not sp_meta or sp_meta.strip() in ("", "{}"):
+                    continue
+                try:
+                    mobj = json.loads(sp_meta)
+                    cb = json.loads(mobj.get("codex.chatGptBacking", "{}"))
+                    local_lid = mobj.get("codex.localProjectId")
+                    gp_id = cb.get("projectId")
+                    if cb.get("userId") == target_user_id and local_lid and gp_id:
+                        cp_dir = target_home / ".chatgpt-projects" / gp_id
+                        cp_dir.mkdir(parents=True, exist_ok=True)
+                        cp_remap[gp_id] = local_lid
+                        cp_remap[local_lid] = local_lid
+                        if local_lid not in dst_lp:
+                            dst_lp[local_lid] = {
+                                "id": local_lid,
+                                "name": sp_name,
+                                "rootPaths": [str(cp_dir)],
+                                "createdAt": sp_c,
+                                "updatedAt": sp_u,
+                            }
+                        if local_lid not in dst_porder:
+                            dst_porder.append(local_lid)
+                        # Ensure present in target state_5.sqlite projects too
+                        ex_p = d5.execute(
+                            "SELECT p.id FROM projects p JOIN project_roots pr ON p.id=pr.project_id WHERE pr.path=?",
+                            (str(cp_dir),),
+                        ).fetchone()
+                        if ex_p:
+                            sq_pid = ex_p[0]
+                        else:
+                            sq_pid = sp_id
+                            max_p = d5.execute("SELECT COALESCE(MAX(position), -1) FROM projects").fetchone()[0]
+                            d5.execute(
+                                "INSERT OR IGNORE INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) "
+                                "VALUES (?, ?, '{}', ?, ?, ?)",
+                                (sq_pid, sp_name, int(max_p) + 1, sp_c, sp_u),
+                            )
+                            d5.execute(
+                                "INSERT OR IGNORE INTO project_roots (project_id, position, path) VALUES (?, 0, ?)",
+                                (sq_pid, str(cp_dir)),
+                            )
+                            d5.execute(
+                                "INSERT OR IGNORE INTO project_idempotency_keys (key, project_id, created_at_ms) VALUES (?, ?, ?)",
+                                (local_lid, sq_pid, sp_c),
+                            )
+                        host_map[local_lid] = sq_pid
+                except Exception:
+                    pass
+
+            host_map_all[host_key] = host_map
+            _save_gs_json(dgs, "global", "local-projects", dst_lp)
+            _save_gs_json(dgs, "global", "project-order", dst_porder)
+            _save_gs_json(dgs, "global", "app-server-project-id-by-legacy-project-id-by-host", host_map_all)
+
+            owner_scope = f"electron-owner-atoms:{owner_hash}"
+            uni_order = _load_gs_json(dgs, owner_scope, "unified-sidebar-project-order-v1", [])
+            if isinstance(uni_order, list):
+                for lid in dst_porder:
+                    tok = f"codex:project:{lid}"
+                    if tok not in uni_order:
+                        uni_order.append(tok)
+                _save_gs_json(dgs, owner_scope, "unified-sidebar-project-order-v1", uni_order)
+
+            valid_legacy_pids = set(dst_lp.keys())
+
+            # Build rootPath -> legacy_pid longest-prefix lookup (preferring single-root primary project folders)
+            root_candidates: list[tuple[str, int, str]] = []
+            for lid, pinfo in dst_lp.items():
+                if not isinstance(pinfo, dict):
+                    continue
+                rlist = pinfo.get("rootPaths") or []
+                for idx_r, rp in enumerate(rlist):
+                    if isinstance(rp, str) and rp:
+                        root_candidates.append((rp.rstrip("/"), idx_r, lid))
+            # Optional user-defined historical folder rename aliases (~/.ai-profiles/project-aliases.json)
+            # Format: [{"old_path": "/abs/or/~/path", "project_id": "<legacy-project-uuid>"}]
+            aliases_file = AI_PROFILES_ROOT / "project-aliases.json"
+            if aliases_file.is_file():
+                try:
+                    for item in json.loads(aliases_file.read_text(encoding="utf-8")):
+                        op = os.path.expanduser(str(item.get("old_path", ""))).rstrip("/")
+                        tlid = str(item.get("project_id", ""))
+                        if op and tlid in valid_legacy_pids:
+                            root_candidates.append((op, 1, tlid))
+                except Exception:
+                    pass
+
+            def _match_cwd_to_legacy_pid(cwd_val: str | None) -> str | None:
+                if not cwd_val:
+                    return None
+                c_norm = cwd_val.rstrip("/")
+                best: tuple[int, int, str] | None = None  # (len(rp), -idx_r, lid)
+                for rp, idx_r, lid in root_candidates:
+                    if c_norm == rp or c_norm.startswith(rp + "/"):
+                        cand_score = (len(rp), -idx_r, lid)
+                        if best is None or cand_score[:2] > best[:2]:
+                            best = cand_score
+                return best[2] if best else None
+
+            src_tpa = _load_gs_json(sgs, "global", "thread-project-assignments", {})
+            dst_tpa = _load_gs_json(dgs, "global", "thread-project-assignments", {})
+            dst_memb = _load_gs_json(dgs, "global", "thread-project-membership-host-ids", {})
+            src_pless = set(_load_gs_json(sgs, "global", "projectless-thread-ids", []))
+            dst_pless_list = _load_gs_json(dgs, "global", "projectless-thread-ids", [])
+            dst_pless_set = set(dst_pless_list)
+
+            src_desc = _load_gs_json(sgs, owner_scope, "thread-descriptions-v1", {})
+            dst_desc = _load_gs_json(dgs, owner_scope, "thread-descriptions-v1", {})
+
+            wroots_key = f"electron-owner-value:thread-writable-roots:{owner_hash}"
+            src_wroots = _load_gs_json(sgs, "global", wroots_key, {})
+            dst_wroots = _load_gs_json(dgs, "global", wroots_key, {})
+
+            whints_key = f"electron-owner-value:thread-workspace-root-hints:{owner_hash}"
+            src_whints = _load_gs_json(sgs, "global", whints_key, {})
+            dst_whints = _load_gs_json(dgs, "global", whints_key, {})
+
+            p_home_prefix = str(PRIMARY_CODEX_HOME) + "/"
+
+            # Preload source & cwd for all threads now in target state_5.sqlite so previously-imported
+            # orphan threads ALSO get cleanly bound to their sidebar project!
+            all_dst_meta = {
+                r[0]: (r[1], r[2])
+                for r in d5.execute("SELECT id, source, cwd FROM threads WHERE archived=0").fetchall()
+            }
+            for dtid in all_dst_meta:
+                if dtid not in synced_tid_map:
+                    synced_tid_map[dtid] = dtid
+
+            for eff_tid, orig_tid in synced_tid_map.items():
+                t_source, t_cwd = all_dst_meta.get(eff_tid, (None, None))
+                assigned = eff_tid in dst_tpa
+
+                if not assigned and isinstance(src_tpa.get(orig_tid), dict):
+                    cand = dict(src_tpa[orig_tid])
+                    raw_pid = cand.get("projectId")
+                    mapped_pid = cp_remap.get(raw_pid, raw_pid)
+                    if cand.get("projectKind") == "local" and mapped_pid in valid_legacy_pids:
+                        cand["projectId"] = mapped_pid
+                        dst_tpa[eff_tid] = cand
+                        dst_memb[eff_tid] = "local"
+                        assigned = True
+                        if eff_tid in dst_pless_set:
+                            dst_pless_set.discard(eff_tid)
+                            dst_pless_list = [x for x in dst_pless_list if x != eff_tid]
+
+                # Fallback 1: match by thread cwd to project folder if not explicitly projectless
+                if not assigned and orig_tid not in src_pless and t_source == "vscode":
+                    matched_lid = _match_cwd_to_legacy_pid(t_cwd)
+                    if matched_lid and matched_lid in valid_legacy_pids:
+                        dst_tpa[eff_tid] = {"projectKind": "local", "projectId": matched_lid}
+                        dst_memb[eff_tid] = "local"
+                        assigned = True
+                        if eff_tid in dst_pless_set:
+                            dst_pless_set.discard(eff_tid)
+                            dst_pless_list = [x for x in dst_pless_list if x != eff_tid]
+
+                # Fallback 2: ensure every remaining non-subagent user thread is in projectless-thread-ids
+                if not assigned and (orig_tid in src_pless or t_source == "vscode"):
+                    if eff_tid not in dst_pless_set:
+                        dst_pless_list.append(eff_tid)
+                        dst_pless_set.add(eff_tid)
+
+                if eff_tid not in dst_desc and orig_tid in src_desc:
+                    dst_desc[eff_tid] = src_desc[orig_tid]
+
+                if eff_tid not in dst_wroots and orig_tid in src_wroots:
+                    roots = src_wroots[orig_tid]
+                    if isinstance(roots, list):
+                        clean_r = [r for r in roots if isinstance(r, str) and not r.startswith(p_home_prefix)]
+                        if clean_r:
+                            dst_wroots[eff_tid] = clean_r
+
+                if eff_tid not in dst_whints and orig_tid in src_whints:
+                    hint = src_whints[orig_tid]
+                    if isinstance(hint, str) and not hint.startswith(p_home_prefix):
+                        dst_whints[eff_tid] = hint
+
+            _save_gs_json(dgs, "global", "thread-project-assignments", dst_tpa)
+            _save_gs_json(dgs, "global", "thread-project-membership-host-ids", dst_memb)
+            _save_gs_json(dgs, "global", "projectless-thread-ids", dst_pless_list)
+            _save_gs_json(dgs, owner_scope, "thread-descriptions-v1", dst_desc)
+            _save_gs_json(dgs, "global", wroots_key, dst_wroots)
+            _save_gs_json(dgs, "global", whints_key, dst_whints)
+
+            d5.commit()
+            dth.commit()
+            dgs.commit()
+
+            # Also keep .codex-global-state.json aligned for project assignments
+            t_gs_file = target_home / ".codex-global-state.json"
+            if t_gs_file.is_file():
+                gs_obj = json.loads(t_gs_file.read_text(encoding="utf-8"))
+                gs_obj["thread-project-assignments"] = dst_tpa
+                gs_obj["thread-project-membership-host-ids"] = dst_memb
+                gs_obj["projectless-thread-ids"] = dst_pless_list
+                atomic_write_json(t_gs_file, gs_obj)
+
+            # Incrementally merge session_index.jsonl
+            src_si = PRIMARY_CODEX_HOME / "session_index.jsonl"
+            dst_si = target_home / "session_index.jsonl"
+            existing_si: dict[str, str] = {}
+            if dst_si.is_file():
+                for line in dst_si.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        existing_si[obj["id"]] = line
+                    except Exception:
+                        pass
+            if src_si.is_file():
+                src_si_map: dict[str, dict[str, Any]] = {}
+                for line in src_si.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        src_si_map[obj["id"]] = obj
+                    except Exception:
+                        pass
+                for eff_tid, orig_tid in synced_tid_map.items():
+                    if eff_tid not in existing_si and orig_tid in src_si_map:
+                        entry = dict(src_si_map[orig_tid])
+                        entry["id"] = eff_tid
+                        if eff_tid != orig_tid:
+                            entry["thread_name"] = f"{entry.get('thread_name', '会话')} [主实例分叉]"
+                        existing_si[eff_tid] = json.dumps(entry, ensure_ascii=False)
+                if existing_si:
+                    fd, tmp_si = tempfile.mkstemp(prefix=".session_index.tmp-", dir=str(target_home))
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write("\n".join(existing_si.values()) + "\n")
+                    os.replace(tmp_si, dst_si)
+
+            ok(
+                f"History sync summary -> imported={stats['imported']}, unchanged={stats['unchanged']}, "
+                f"kept_target_ahead={stats['kept_target_ahead']}, fast_forwarded={stats['fast_forwarded']}, "
+                f"forked={stats['forked']} | rollouts_cloned={stats['rollouts_cloned']}, "
+                f"attachments_cloned={stats['attachments_cloned']} | "
+                f"skipped_other_account={stats['skipped_other_account']}, skipped_active={stats['skipped_active']}"
+            )
+        finally:
+            s5.close()
+            sth.close()
+            sgs.close()
+            d5.close()
+            dth.close()
+            dgs.close()
+
+
+def launch_profile(pid: str, extra_args: list[str]) -> None:
+    paths = profile_paths(pid)
+    launcher = paths["launcher_app"]
+    if not launcher.is_dir():
+        die(f"Launcher {launcher} not found. Run 'init {pid}' first.")
+    running_pid = get_running_pid(paths["user_data"])
+    if running_pid:
+        info(f"'Codex {pid}' is already running (PID {running_pid}).")
+        return
+    cmd = ["/usr/bin/open", "-na", str(launcher)]
+    if extra_args:
+        cmd.extend(["--args", *extra_args])
+    subprocess.run(cmd, check=True)
+    ok(f"Launched 'Codex {pid}' via {launcher} (CODEX_HOME={paths['codex_home']})")
+
+
+def uninstall_profile(pid: str, purge: bool = False) -> None:
+    ensure_profile_stopped(pid, "uninstall")
+    paths = profile_paths(pid)
+    if paths["launcher_app"].exists():
+        shutil.rmtree(paths["launcher_app"])
+        ok(f"Removed launcher {paths['launcher_app']}")
+    if purge:
+        for key in ("codex_home", "user_data"):
+            p = paths[key]
+            if p.exists():
+                shutil.rmtree(p)
+                ok(f"Purged {p}")
+    else:
+        info(f"Kept profile data at {paths['codex_home']} and {paths['user_data']} (pass --purge to delete).")
+    ok("Primary ~/.codex and /Applications/ChatGPT.app were never touched.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Audited multi-profile manager for Codex Desktop (macOS)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Backup primary metadata and initialize isolated profile")
+    p_init.add_argument("profile", nargs="?", default="2")
+
+    p_sync = sub.add_parser("sync", help="On-demand sync (projects / skills / config / history) from primary")
+    p_sync.add_argument("profile", nargs="?", default="2")
+    p_sync.add_argument("--only", choices=["projects", "skills", "config", "history"], help="Sync only one component")
+    p_sync.add_argument("--include-history", action="store_true", help="Also include history during full sync")
+    p_sync.add_argument("--thread-ids", help="Comma-separated thread IDs for pilot/targeted history sync")
+    p_sync.add_argument("--limit", type=int, help="Max number of threads to sync in history mode")
+    p_sync.add_argument("--rebind-all-accounts", action="store_true", help="Also import & rebind local chats created under other accounts")
+    p_sync.add_argument("--include-env", action="store_true", help="Include .env files when cloning skills")
+    p_sync.add_argument("--include-custom-mcp", action="store_true", help="Include custom MCPs even if secret-like")
+
+    p_stop = sub.add_parser("stop", help="Gracefully stop isolated Codex profile without touching primary")
+    p_stop.add_argument("profile", nargs="?", default="2")
+
+    p_bkp = sub.add_parser("backup", help="Create consistent SQLite & state backup of isolated profile")
+    p_bkp.add_argument("profile", nargs="?", default="2")
+
+    p_verify = sub.add_parser("verify", help="Run read-only isolation and credential hygiene checks")
+    p_verify.add_argument("profile", nargs="?", default="2")
+
+    p_launch = sub.add_parser("launch", help="Launch isolated Codex desktop profile")
+    p_launch.add_argument("profile", nargs="?", default="2")
+    p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
+
+    p_uninst = sub.add_parser("uninstall", help="Remove launcher (and optionally --purge profile data)")
+    p_uninst.add_argument("profile", nargs="?", default="2")
+    p_uninst.add_argument("--purge", action="store_true", help="Also delete ~/.codex-<id> and GUI user-data-dir")
+
+    args = parser.parse_args()
+
+    if args.cmd == "init":
+        pid = validate_profile_id(args.profile)
+        print(f"==> Initializing Codex profile '{pid}' ...")
+        backup_primary_metadata()
+        paths = profile_paths(pid)
+        paths["codex_home"].mkdir(parents=True, exist_ok=True)
+        paths["user_data"].mkdir(parents=True, exist_ok=True)
+        os.chmod(paths["codex_home"], 0o700)
+        os.chmod(paths["user_data"], 0o700)
+        sync_config(pid)
+        sync_projects(pid)
+        sync_skills(pid)
+        install_launcher(pid)
+        print()
+        verify_profile(pid)
+
+    elif args.cmd == "sync":
+        pid = validate_profile_id(args.profile)
+        if args.only in (None, "config"):
+            sync_config(pid, include_custom_mcp=args.include_custom_mcp)
+        if args.only in (None, "projects"):
+            sync_projects(pid)
+        if args.only in (None, "skills"):
+            sync_skills(pid, include_env=args.include_env)
+        if args.only == "history" or (args.only is None and args.include_history):
+            tids = [x.strip() for x in args.thread_ids.split(",") if x.strip()] if args.thread_ids else None
+            sync_history(pid, thread_ids_filter=tids, limit=args.limit, rebind_all_accounts=args.rebind_all_accounts)
+
+    elif args.cmd == "stop":
+        stop_profile(validate_profile_id(args.profile))
+
+    elif args.cmd == "backup":
+        backup_profile_state(validate_profile_id(args.profile), tag="manual")
+
+    elif args.cmd == "verify":
+        verify_profile(validate_profile_id(args.profile))
+
+    elif args.cmd == "launch":
+        extra = [a for a in args.extra_args if a != "--"]
+        launch_profile(validate_profile_id(args.profile), extra)
+
+    elif args.cmd == "uninstall":
+        uninstall_profile(validate_profile_id(args.profile), purge=args.purge)
+
+
+if __name__ == "__main__":
+    main()

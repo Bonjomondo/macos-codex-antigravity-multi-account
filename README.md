@@ -1,0 +1,276 @@
+# macOS Codex & Antigravity 2.x 同用户双开与隔离同步方案
+
+在 **同一个 macOS 系统用户** 下同时运行多个 **OpenAI Codex 桌面端** 与 **Google Antigravity 2.x 桌面端** 实例：
+
+- **同屏多号并行**：2 个 Codex + 2 个 Antigravity（或更多）同时在线，分别消耗各自个人订阅/账号额度，无需切换 macOS 系统用户，也不依赖 GCP ADC / API Key 替代。
+- **主实例零侵入**：原生安装的主程序、`~/.codex`、`~/.gemini`、主钥匙串 `login.keychain-db` 全程只读不动，不影响正在运行的长耗时 Agent 任务。
+- **源码与技能共享、写入隔离**：共享同一份本地项目文件夹；通过 APFS 写时复制（`cp -cR`）克隆全部 Skills 与 Plugins，**0 额外磁盘块占用**且彻底解耦软链接写冲突，自动剔除 `.env` 与硬编码主目录路径。
+- **项目列表 & 历史会话可增量同步**：支持一键迁移左侧项目索引与历史对话，采用 **SQLite 在线一致性快照 + 按需增量合并 + 分叉双保留**，重复执行幂等无重复。
+- **随时可回滚卸载**：提供轻量化 `.app` 启动器（几 KB，随主程序自动同步更新）与 `--purge` 一键无痕清理。
+
+---
+
+## 目录
+
+1. [为什么简单双开会失效？（实机踩坑总结）](#1-为什么简单双开会失效实机踩坑总结)
+2. [整体隔离架构](#2-整体隔离架构)
+3. [前置条件与安装](#3-前置条件与安装)
+4. [阶段一：部署 Codex 双开](#4-阶段一部署-codex-双开)
+5. [阶段二：部署 Antigravity 2.x 双开](#5-阶段二部署-antigravity-2x-双开)
+6. [按需增量同步（项目 / Skills / 历史记录）](#6-按需增量同步项目--skills--历史记录)
+7. [多实例并行防踩踏协作规范](#7-多实例并行防踩踏协作规范)
+8. [上线验收清单（8 项实测）](#8-上线验收清单8-项实测)
+9. [常见问题与卸载回滚](#9-常见问题与卸载回滚)
+
+---
+
+## 1. 为什么简单双开会失效？（实机踩坑总结）
+
+在 macOS 上直接 `open -n` 或只传 `--user-data-dir` 会踩到以下 6 个真实陷阱，本仓库脚本已全部针对性规避：
+
+| 问题 | 根因 | 本方案解法 |
+| :--- | :--- | :--- |
+| **Codex 找不到 `Codex.app`** | 许多 Mac 上 Codex 桌面端实际打包在 `/Applications/ChatGPT.app`（`CFBundleIdentifier = com.openai.codex`） | 通过 Bundle ID 自动识别 `Codex.app` 或 `ChatGPT.app`，支持 `CODEX_APP_PATH` 覆盖 |
+| **Codex 副实例 MCP 误写主目录** | `~/.codex/config.toml` 中内置 `node_repl` 的 `CODEX_HOME` 与 `notify` 路径写死了绝对主路径 | 同步配置时剥离硬编码主路径与内置 MCP，由副实例登录后按自身 `CODEX_HOME` 自动生成 |
+| **Codex 历史会话归属漏绑** | 部分早期会话未写 `thread-project-assignments`，或绑定了云端项目/异号 `creator_user_id` | 过滤云端绑定项目后，自动按 `cwd` 前缀匹配回挂载到对应左侧项目，支持可选重绑异号历史 |
+| **Antigravity 只加 `--user-data-dir` 仍串号** | Antigravity 2.x 后端 `language_server` / Daemon 与 OAuth 读的是 `$HOME/.gemini` 与 macOS Keychain | 四层联动隔离：`HOME` + `--user-data-dir` + 私有钥匙串 + 无 `CFBundleURLTypes` 轻量启动器 |
+| **Antigravity 副钥匙串命名 `login.keychain-db` 报 `rc=51` 失败** | macOS `securityd` 对 `login.keychain-db` 有特殊系统槽位绑定，在未切换系统用户下创建同名文件会导致 `SecKeychainUnlock` 密码校验报错 | 副钥匙串改用独立命名 `agy-profile-<id>.keychain-db`，所有 `security` 命令严格关在 `HOME=~/.ag-profile-<id>` 子进程内执行，主系统偏好 `com.apple.security.plist` 零写入 |
+| **直接软链 Skills 导致并发写冲突** | 多 Agent 同时更新/安装技能或修改 `.env` 会互相污染 | 使用 APFS Copy-on-Write（`cp -cR`）解引用克隆为独立实目录，并过滤 `.env`/私钥文件 |
+
+---
+
+## 2. 整体隔离架构
+
+| 实例 | 启动器 | 状态 / HOME 隔离目录 | GUI 数据目录 (`--user-data-dir`) | 认证凭证位置 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Codex 主号** | 原有 `ChatGPT.app` / `Codex.app` | `~/.codex`（只读不动） | `~/Library/Application Support/Codex` | `~/.codex/auth.json` |
+| **Codex 副号** | `~/Applications/Codex 2.app` | `~/.codex-2` | `~/Library/Application Support/Codex-2` | `~/.codex-2/auth.json` |
+| **Antigravity 主号** | 原有 `/Applications/Antigravity.app` | `~`（`~/.gemini`，只读不动） | `~/Library/Application Support/Antigravity` | `~/Library/Keychains/login.keychain-db` |
+| **Antigravity 副号** | `~/Applications/Antigravity 2.app` | `~/.ag-profile-2` | `~/.ag-profile-2/Library/Application Support/Antigravity` | `~/.ag-profile-2/Library/Keychains/agy-profile-2.keychain-db` |
+
+> **关键设计原则**：
+> 1. 所有操作与备份统一收敛在 `~/.ai-profiles/`（权限 `0700`）。
+> 2. 永远 **一账号一目录**：不要在两个实例登录同一个 OpenAI 或同一个 Google 账号，否则 Refresh Token 轮换会让先刷新的实例把另一个挤下线。
+> 3. **永远先停副实例再做增量同步**：两个脚本均内置基于 Electron `SingletonLock` 活体 PID 检测（Antigravity 额外检测专属 Daemon Hub 进程），副实例运行中会直接拒绝写库，防止 SQLite WAL 损坏。
+
+---
+
+## 3. 前置条件与安装
+
+### 环境要求
+- macOS（推荐 APFS 文件系统，macOS 13+，Apple Silicon / Intel 均可）
+- Python **3.11+**（用于内置 `tomllib` 解析 `config.toml`）
+- 已安装 Codex 桌面端（`com.openai.codex`）和/或 Google Antigravity 桌面端（`com.google.antigravity`）
+
+### 安装步骤
+
+```bash
+git clone https://github.com/Bonjomondo/macos-codex-antigravity-multi-account.git
+cd macos-codex-antigravity-multi-account
+
+# 审查脚本内容后执行安装（仅安装到 ~/.ai-profiles/bin 并软链至 ~/.local/bin，无需 sudo）
+chmod +x install.sh
+./install.sh
+```
+
+确保 `~/.local/bin` 在你的 `PATH` 中（如未添加，可写入 `~/.zshrc`）：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+---
+
+## 4. 阶段一：部署 Codex 双开
+
+### 4.1 初始化并启动 `Codex 2`
+
+```bash
+# 1. 备份主实例非敏感配置，初始化 ~/.codex-2、迁移纯本地项目、APFS 克隆 Skills 并生成 ~/Applications/Codex 2.app
+codex-profile init 2
+
+# 2. 启动 Codex 2（也可在 Finder / Spotlight 直接打开 ~/Applications/Codex 2.app）
+codex-profile launch 2
+```
+
+### 4.2 登录第 2 个 OpenAI 账号并体检
+
+1. 在弹出的 **Codex 2** 窗口中登录你的**第 2 个 OpenAI 账号**。
+2. 运行只读隔离体检，确认两个实例账号哈希完全不同、`config.toml` 无主目录残留：
+
+```bash
+codex-profile verify 2
+```
+
+### 4.3 （可选）迁移 Codex 历史会话记录
+
+`init` 默认只迁移项目文件夹与 Skills，不迁移历史对话。如需把本地历史记录同步进 `Codex 2`：
+
+```bash
+# 先安全停止 Codex 2（不会影响主实例）
+codex-profile stop 2
+
+# 方案 A：仅导入当前副账号自己及早期未绑定账号的本地会话
+codex-profile sync 2 --only history
+
+# 方案 B：若你想先小批量试点 2 条会话测试续聊隔离
+codex-profile sync 2 --only history --limit 2
+
+# 方案 C：如果你之前在主窗口频繁切过号，希望把主实例全部本地历史一并重绑并同步过来
+codex-profile sync 2 --only history --rebind-all-accounts
+
+# 重新拉起并体检
+codex-profile launch 2
+codex-profile verify 2
+```
+
+**历史同步安全机制**：
+- 同步前自动使用 SQLite `backup()` 对副实例做一致备份（保存在 `~/.ai-profiles/backups/`）。
+- 主实例采用在线非阻塞 `sqlite3.backup()` 快照读取，自动跳过 `inProgress` 运行中会话。
+- 按 `turn_id` 序列做四态比对：一致跳过、副实例超前则保护不覆盖、主实例单向追加则快进、**双边分叉则保留副实例原会话并将主实例分支另存为 `[主实例分叉]`**。
+
+---
+
+## 5. 阶段二：部署 Antigravity 2.x 双开
+
+### 5.1 先做无敏感测试钥匙串验证（强烈建议）
+
+在写入任何真实 Google 登录凭证前，先验证隔离 `HOME` 下的钥匙串读写是否 100% 不污染主用户：
+
+```bash
+agy-profile test-keychain 2
+```
+
+通过标志：
+- `Isolated HOME default-keychain` 指向 `~/.ag-profile-2/Library/Keychains/agy-profile-2.keychain-db`；
+- 探针条目写入/读取成功，且主用户下 `security find-generic-password` 不可见；
+- 主用户 `~/Library/Preferences/com.apple.security.plist` 未被污染，主用户 `login.keychain-db` 字节大小与纳秒级修改时间完全不变。
+
+### 5.2 初始化并启动 `Antigravity 2`
+
+```bash
+# 1. 初始化 ~/.ag-profile-2，迁移项目、APFS 克隆 Skills/Plugins、生成 ~/Applications/Antigravity 2.app
+agy-profile init 2
+
+# 2. 启动 Antigravity 2
+agy-profile launch 2
+```
+
+### 5.3 登录第 2 个 Google 账号与实测校验
+
+1. 点击 **Antigravity 2** 中的 **Sign in**，在浏览器中选择你的**第 2 个 Google 个人账号**完成 OAuth 授权。
+   > **关于 `antigravity://` URL Scheme 回调的提示**：
+   > - 如果授权走本地 `127.0.0.1` 端口回调，会直接回到 **Antigravity 2** 窗口；
+   > - 如果你的版本弹出系统 `antigravity://` 协议且默认唤起了主窗口，可复制页面上的授权码/回调链接粘贴回副窗口，或在主窗口空闲时短暂退出主窗口完成这**唯一一次**首次登录（登录态持久保存在副钥匙串中，后续双开重启与自动刷新不再走浏览器回调）。
+2. 登录成功并发起一次测试对话后，运行多层隔离审计：
+
+```bash
+agy-profile verify 2
+```
+
+确认输出包含：
+- 主实例与副实例各自拥有独立的 Active Daemon Hub 端口与 PID，且 `installation_id` 不同；
+- `Profile keychain service names` 中出现 `'gemini'`，而主用户的钥匙串列表与 `com.apple.security.plist` 保持原样未变。
+
+### 5.4 （可选）迁移 Antigravity 历史会话与脑图
+
+```bash
+agy-profile stop 2
+agy-profile sync 2 --only history
+agy-profile launch 2
+agy-profile verify 2
+```
+
+该命令会自动跳过主实例当前活跃（非 `CASCADE_RUN_STATUS_IDLE` 或带 `.db-wal`）的对话，将已空闲会话的 `.db`、`.pbtxt` 注释、`brain/` Artifacts 目录及 `conversations_fts` 全文索引写隔离克隆到 `~/.ag-profile-2`，并自动按 Protobuf 格式重建 `agyhub_summaries_proto.pb`。
+
+---
+
+## 6. 按需增量同步（项目 / Skills / 历史记录）
+
+后续主号新增了项目、技能、插件或历史对话，随时可按需把增量合并到副号（不会覆盖副号已有新对话与登录态）：
+
+```bash
+# Codex 增量全同步（项目 + Skills + 偏好配置 + 历史）
+codex-profile stop 2
+codex-profile sync 2 --include-history
+codex-profile launch 2
+
+# 或只同步其中某一项
+codex-profile sync 2 --only projects
+codex-profile sync 2 --only skills
+codex-profile sync 2 --only config
+
+# Antigravity 增量全同步（项目 + Skills/Plugins + 配置 + 历史）
+agy-profile stop 2
+agy-profile sync 2 --include-history
+agy-profile launch 2
+```
+
+> **提示**：如果你在 Codex 中曾经重命名或移动过项目目录导致老对话没有自动归入新项目，可在 `~/.ai-profiles/project-aliases.json` 添加路径别名映射：
+> ```json
+> [
+>   {
+>     "old_path": "~/Downloads/my-project-old-name",
+>     "project_id": "<目标项目的 legacy UUID>"
+>   }
+> ]
+> ```
+
+---
+
+## 7. 多实例并行防踩踏协作规范
+
+四个实例同时访问同一份本地源码时，建议配合以下工程实践：
+
+1. **同一套项目规范（`AGENTS.md`）**：在项目根目录维护 `AGENTS.md`（Codex 与 Antigravity 均原生自动加载），避免规则漂移。
+2. **跨账号/跨工具任务交接（`docs/HANDOFF.md`）**：某个账号额度耗尽或需要换模型时，让当前 Agent 更新 `docs/HANDOFF.md`（记录当前分支、已改文件、下一步待办），另一个实例直接读取继续。
+3. **并行写代码必开 Git Worktree**：
+   - **一写一审 / 排查日志**：直接打开同一项目主目录；
+   - **两个 Agent 同时修改代码**：在 Codex 或 Antigravity 新建任务时选择 **Worktree** 模式，或手动执行 `git worktree add ../proj-feat-b -b feat/b`，共享同一 `.git` 仓库但隔离工作区。
+
+---
+
+## 8. 上线验收清单（8 项实测）
+
+部署完成后，建议按以下清单逐项验证（不要只看到两个窗口就认为完成）：
+
+- [ ] **双账号显示独立**：两个 Codex / 两个 Antigravity 窗口头像与账号信息各自对应不同账号。
+- [ ] **双窗口并发模型请求**：主副窗口同时发起对话，均能正常返回且计费额度独立消耗。
+- [ ] **无串号与主环境零污染**：运行 `codex-profile verify 2` 与 `agy-profile verify 2` 全绿通过。
+- [ ] **历史续聊写隔离**：在副实例打开迁移的历史对话追加一条新消息，主实例不出现该消息，副实例重启后保留。
+- [ ] **Token 长时刷新不互踢**：连续运行数小时经历自动 Token 刷新后，主副实例均保持各自登录态不掉线。
+- [ ] **退出副实例不影响主实例**：`stop 2` 或手动关闭副窗口时，主实例正在执行的任务不受任何中断。
+- [ ] **重启应用与重启 Mac 恢复**：重启电脑后重新点开 `Codex 2.app` 与 `Antigravity 2.app`，无需重新登录即可恢复使用。
+- [ ] **工具链功能正常**：MCP、Skills、Git、SSH 及内置终端在副实例中均可正常工作。
+
+---
+
+## 9. 常见问题与卸载回滚
+
+### Q1：可以开第 3 个、第 4 个实例吗？
+可以。将参数 `2` 替换为任意合法 ID（字母、数字、`-`、`_`，最长 24 字符），例如 `codex-profile init 3` / `agy-profile init work`。
+
+### Q2：主程序更新后，轻量启动器会失效吗？
+不会。轻量启动器内嵌的是 `exec "/Applications/..."` 调用主程序二进制，主程序自动更新后副实例同步升级，无需重新克隆 600MB App。
+
+### Q3：如何把启动器固定到 Dock？
+打开 Finder 前往 `~/Applications/`（快捷键 `Cmd + Shift + G`），直接将 `Codex 2.app` 与 `Antigravity 2.app` 拖入 Dock 即可。
+
+### Q4：如何完全卸载回滚？
+不会修改任何主实例文件，随时可无痕清理：
+
+```bash
+# 仅移除启动器（保留副实例数据与登录态，日后重装 init 即可复用）
+codex-profile stop 2 && codex-profile uninstall 2
+agy-profile stop 2 && agy-profile uninstall 2
+
+# 彻底删除启动器及副实例全部隔离数据（包括 ~/.codex-2、~/.ag-profile-2、GUI 数据与私有钥匙串）
+codex-profile stop 2 && codex-profile uninstall 2 --purge
+agy-profile stop 2 && agy-profile uninstall 2 --purge
+```
+
+---
+
+## License
+
+MIT License — 欢迎自取、魔改与反馈真机适配报告。使用多账号功能请遵守各自服务商的用户协议。
