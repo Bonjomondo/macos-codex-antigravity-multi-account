@@ -250,8 +250,21 @@ agy-profile launch 2
 ### Q1：可以开第 3 个、第 4 个实例吗？
 可以。将参数 `2` 替换为任意合法 ID（字母、数字、`-`、`_`，最长 24 字符），例如 `codex-profile init 3` / `agy-profile init work`。
 
-### Q2：主程序更新后，轻量启动器会失效吗？
-不会。轻量启动器内嵌的是 `exec "/Applications/..."` 调用主程序二进制，主程序自动更新后副实例同步升级，无需重新克隆 600MB App。
+### Q2：主程序更新后，轻量启动器会失效吗？为什么以前 Antigravity 更新后副号会弹出重新登录？
+轻量启动器内嵌的是 `exec "/Applications/..."` 调用主程序二进制，主程序自动更新后副实例会同步升级，且**副号私有钥匙串里的 OAuth 凭证本身不会因更新失效**。如果你曾遇到更新后副号要求重新登录，通常由以下两个独立原因叠加导致，新版 `agy-profile` 已一并根治：
+
+1. **自动更新器绕过副号入口**：在副实例窗口内点击 `Restart to Update` 时，Squirrel.Mac 会直接重启 `/Applications/Antigravity.app`，不会带上 `HOME=~/.ag-profile-2` 与 `--user-data-dir`，导致拉起主实例或串环境。
+   - **修复**：`agy-profile` 会在副实例 `app_storage.json` 中自动写入 `"autoCheckForUpdates": "false"`，由主实例统一负责应用升级；主程序更新完毕后，始终通过 `~/Applications/Antigravity 2.app` 或 `agy-profile launch 2` 打开副号。
+2. **隔离 `HOME` 缺失代理变量导致 OAuth Token 刷新超时（假掉登录）**：如果本机依赖系统代理（如 Clash Verge / Surge 的系统代理模式而非 TUN）访问 `oauth2.googleapis.com`，主实例会从 `~/.zshrc` 读取 `HTTP_PROXY`/`HTTPS_PROXY`，而隔离后的 `~/.ag-profile-2` 原本没有 `.zshrc`，Go 编写的 `language_server` 又不会自动读取 macOS 系统代理，导致每次重启刷新 Token 时请求 `oauth2.googleapis.com/token` 超时（`startup_wait_timeout`），前端误判 `valid=false` 从而退回登录页。
+   - **修复**：新版启动器会自动读取 macOS 当前系统代理（`scutil --proxy`）并生成不覆盖隔离 `HOME` 的 `.zshrc`/`.zprofile` 桥接，同时清洗从终端/沙箱意外继承的临时代理环境变量。
+
+已安装旧版启动器的用户，执行以下命令即可无损升级启动器并自动恢复原有登录态（无需重装或重新登录）：
+
+```bash
+agy-profile stop 2
+agy-profile refresh-launcher 2
+agy-profile launch 2
+```
 
 ### Q3：如何把启动器固定到 Dock？
 打开 Finder 前往 `~/Applications/`（快捷键 `Cmd + Shift + G`），直接将 `Codex 2.app` 与 `Antigravity 2.app` 拖入 Dock 即可。
