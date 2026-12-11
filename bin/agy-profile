@@ -22,7 +22,9 @@ Core safety & isolation guarantees:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -37,7 +39,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 HOME = Path.home()
 PRIMARY_GEMINI_DIR = HOME / ".gemini"
@@ -47,6 +49,9 @@ PRIMARY_SEC_PLIST = HOME / "Library" / "Preferences" / "com.apple.security.plist
 
 AI_PROFILES_ROOT = HOME / ".ai-profiles"
 BACKUPS_ROOT = AI_PROFILES_ROOT / "backups"
+LOCKS_ROOT = AI_PROFILES_ROOT / "locks"
+PRIMARY_LAUNCHER_APP = HOME / "Applications" / "Antigravity 1.app"
+AGY_PROFILE_BIN = AI_PROFILES_ROOT / "bin" / "agy-profile"
 
 APP_CANDIDATES = [
     Path("/Applications/Antigravity.app"),
@@ -156,7 +161,21 @@ def get_running_pid(user_data_dir: Path) -> int | None:
     return None
 
 
+def _pid_is_agy_language_server(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    comm = subprocess.run(
+        ["/bin/ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return "language_server" in comm
+
+
 def get_daemon_pids(gemini_dir: Path) -> set[int]:
+    """Returns PIDs of live Antigravity Desktop language_server daemons (ignores recycled OS PIDs & unrelated CLI hubs)."""
     ddir = gemini_dir / "antigravity" / "daemon"
     pids: set[int] = set()
     if not ddir.is_dir():
@@ -165,12 +184,93 @@ def get_daemon_pids(gemini_dir: Path) -> set[int]:
         try:
             d = json.loads(hf.read_text(encoding="utf-8"))
             p = d.get("pid")
-            if isinstance(p, int):
-                os.kill(p, 0)
+            if isinstance(p, int) and _pid_is_agy_language_server(p):
                 pids.add(p)
         except Exception:
             pass
     return pids
+
+
+@contextlib.contextmanager
+def acquire_sync_lock(name: str, blocking: bool = True) -> Iterator[bool]:
+    LOCKS_ROOT.mkdir(parents=True, exist_ok=True)
+    os.chmod(LOCKS_ROOT, 0o700)
+    lock_path = LOCKS_ROOT / f"{name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, flags)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        os.close(fd)
+
+
+def open_ro_sqlite(db_path: Path, row_factory: Any = None) -> sqlite3.Connection:
+    con = sqlite3.connect(str(db_path), timeout=10.0)
+    con.execute("PRAGMA query_only = ON")
+    if row_factory is not None:
+        con.row_factory = row_factory
+    return con
+
+
+def prune_old_backups(prefix: str, keep: int = 5) -> None:
+    if not BACKUPS_ROOT.is_dir():
+        return
+    matches = sorted(
+        [p for p in BACKUPS_ROOT.iterdir() if p.is_dir() and p.name.startswith(prefix)],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old_dir in matches[keep:]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def is_conv_wal_active(agy_dir: Path, cid: str) -> bool:
+    """Only treat a conversation's .db-wal as actively written if non-empty and modified within 60s."""
+    wal = agy_dir / "conversations" / f"{cid}.db-wal"
+    if not wal.is_file():
+        return False
+    try:
+        st = wal.stat()
+        return st.st_size > 0 and (time.time() - st.st_mtime < 60.0)
+    except OSError:
+        return False
+
+
+def detect_active_tasks(gemini_dir: Path, is_running: bool) -> list[dict[str, str]]:
+    if not is_running:
+        return []
+    agy_dir = gemini_dir / "antigravity"
+    sum_db = agy_dir / "conversation_summaries.db"
+    if not sum_db.is_file():
+        return []
+    tasks: list[dict[str, str]] = []
+    try:
+        con = open_ro_sqlite(sum_db)
+        try:
+            rows = con.execute(
+                "SELECT conversation_id, title, status, not_fully_idle "
+                "FROM conversation_summaries "
+                "WHERE status != 'CASCADE_RUN_STATUS_IDLE' OR COALESCE(not_fully_idle, 0) != 0"
+            ).fetchall()
+            for cid, title, status, nfi in rows:
+                label = (title or cid[:8]).strip().splitlines()[0][:50]
+                tasks.append({"id": cid, "title": label, "status": str(status or "")})
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return tasks
 
 
 def ensure_profile_stopped(pid: str, action: str) -> None:
@@ -182,6 +282,49 @@ def ensure_profile_stopped(pid: str, action: str) -> None:
             f"Antigravity profile '{pid}' is currently active (GUI={rpid}, daemon={sorted(dpids)}).\n"
             f"    Run 'agy-profile stop {pid}' before '{action}'."
         )
+
+
+def ensure_primary_stopped(action: str) -> None:
+    rpid = get_running_pid(PRIMARY_USER_DATA)
+    dpids = get_daemon_pids(PRIMARY_GEMINI_DIR)
+    if rpid or dpids:
+        die(
+            f"Primary Antigravity is currently active (GUI={rpid}, daemon={sorted(dpids)}).\n"
+            f"    Please quit Primary Antigravity (Cmd+Q) before '{action}'."
+        )
+
+
+def stop_primary(timeout_sec: float = 12.0) -> None:
+    """Gracefully stops Primary Antigravity Desktop (ONLY called explicitly or during bidirectional sync after active-task guard)."""
+    rpid = get_running_pid(PRIMARY_USER_DATA)
+    if rpid:
+        info(f"Sending graceful SIGTERM to Primary Antigravity GUI (PID {rpid})...")
+        os.kill(rpid, signal.SIGTERM)
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                os.kill(rpid, 0)
+                time.sleep(0.15)
+            except ProcessLookupError:
+                ok(f"Primary Antigravity GUI (PID {rpid}) exited cleanly.")
+                break
+        else:
+            die(f"Primary Antigravity GUI (PID {rpid}) did not exit within {timeout_sec}s.")
+    else:
+        info("Primary Antigravity GUI is already stopped.")
+
+    for dpid in sorted(get_daemon_pids(PRIMARY_GEMINI_DIR)):
+        info(f"Stopping Primary Antigravity language_server daemon (PID {dpid})...")
+        try:
+            os.kill(dpid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if not _pid_is_agy_language_server(dpid):
+                ok(f"Primary language_server daemon (PID {dpid}) exited cleanly.")
+                break
+            time.sleep(0.15)
 
 
 def stop_profile(pid: str, timeout_sec: float = 12.0) -> None:
@@ -627,23 +770,47 @@ def apfs_clone_collection_dir(
     return entries_cloned, files_count, skipped_creds
 
 
-def sync_projects(pid: str) -> None:
-    paths = profile_paths(pid)
-    src_projs = PRIMARY_GEMINI_DIR / "config" / "projects"
-    dst_projs = paths["gemini_dir"] / "config" / "projects"
-    dst_projs.mkdir(parents=True, exist_ok=True)
+def _sidecar_project_ids(gemini_dir: Path) -> set[str]:
+    cfg_file = gemini_dir / "config" / "config.json"
+    if not cfg_file.is_file():
+        return set()
+    try:
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        sc = cfg.get("sidecars") or {}
+        return {
+            str(v.get("projectId"))
+            for v in sc.values()
+            if isinstance(v, dict) and v.get("projectId")
+        }
+    except Exception:
+        return set()
 
-    if not src_projs.is_dir():
-        info("No primary ~/.gemini/config/projects directory found.")
-        return
+
+def _user_project_files(gemini_dir: Path) -> dict[str, Path]:
+    projs_dir = gemini_dir / "config" / "projects"
+    if not projs_dir.is_dir():
+        return {}
+    sc_ids = _sidecar_project_ids(gemini_dir)
+    out: dict[str, Path] = {}
+    for pf in sorted(projs_dir.glob("*.json")):
+        if pf.stem in sc_ids:
+            continue
+        out[pf.name] = pf
+    return out
+
+
+def sync_projects_between(src_gemini: Path, dst_gemini: Path, quiet: bool = False) -> int:
+    src_map = _user_project_files(src_gemini)
+    dst_projs = dst_gemini / "config" / "projects"
+    dst_projs.mkdir(parents=True, exist_ok=True)
+    dst_sc_ids = _sidecar_project_ids(dst_gemini)
 
     added = 0
-    total = 0
-    for pf in sorted(src_projs.glob("*.json")):
-        total += 1
-        target_pf = dst_projs / pf.name
+    for fname, pf in src_map.items():
+        if pf.stem in dst_sc_ids:
+            continue
+        target_pf = dst_projs / fname
         if not target_pf.exists():
-            # Copy project definition while resetting transient permissionGrants if desired, or keep clean copy
             data = json.loads(pf.read_text(encoding="utf-8"))
             allowed = {
                 k: data[k]
@@ -651,14 +818,27 @@ def sync_projects(pid: str) -> None:
                 if k in data
             }
             allowed["permissionGrants"] = data.get("permissionGrants", {})
-            fd, tmp_p = tempfile.mkstemp(prefix=f".{pf.name}.tmp-", dir=str(dst_projs))
+            fd, tmp_p = tempfile.mkstemp(prefix=f".{fname}.tmp-", dir=str(dst_projs))
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(allowed, f, ensure_ascii=False, indent=2)
                 f.write("\n")
             os.replace(tmp_p, target_pf)
             added += 1
 
-    ok(f"Synced Antigravity projects to profile '{pid}': {total} checked, +{added} newly added")
+    if not quiet:
+        ok(f"Synced Antigravity projects ({src_gemini.parent.name} -> {dst_gemini.parent.name}): {len(src_map)} checked, +{added} added")
+    return added
+
+
+def sync_projects(pid: str, direction: str = "primary-to-profile", quiet: bool = False) -> int:
+    paths = profile_paths(pid)
+    if direction == "primary-to-profile":
+        return sync_projects_between(PRIMARY_GEMINI_DIR, paths["gemini_dir"], quiet=quiet)
+    elif direction == "profile-to-primary":
+        return sync_projects_between(paths["gemini_dir"], PRIMARY_GEMINI_DIR, quiet=quiet)
+    else:
+        die(f"Unknown direction: {direction}")
+        return 0
 
 
 def sync_skills_and_plugins(pid: str, include_env: bool = False) -> None:
@@ -773,6 +953,33 @@ def disable_secondary_auto_update(pid: str) -> None:
     ok(f"Disabled auto-update checks in secondary profile ({storage_file.name}: autoCheckForUpdates='false')")
 
 
+def _agy_auto_sync_snippet(pid: str, direction: str) -> str:
+    return f"""# Fast pre-launch incremental sync (no-op in <50ms if target already running or up-to-date)
+if [[ -x "{AGY_PROFILE_BIN}" ]]; then
+  /usr/bin/python3 -c '
+import subprocess, sys
+try:
+    subprocess.run(sys.argv[1:], timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except Exception:
+    pass
+' "{AGY_PROFILE_BIN}" sync "{pid}" --direction "{direction}" --auto-launch-sync || true
+fi"""
+
+
+def _sign_launcher(launcher: Path) -> None:
+    subprocess.run(
+        ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(launcher)],
+        capture_output=True,
+    )
+    sign_res = subprocess.run(
+        ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(launcher)],
+        capture_output=True,
+        text=True,
+    )
+    if sign_res.returncode != 0:
+        warn(f"Ad-hoc codesign warning: {sign_res.stderr.strip()}")
+
+
 def install_launcher(pid: str) -> Path:
     paths = profile_paths(pid)
     app_bundle, app_exec = find_primary_app()
@@ -796,8 +1003,8 @@ def install_launcher(pid: str) -> Path:
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": f"Antigravity {pid}",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0.0",
-        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleVersion": "2",
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
     }
@@ -808,6 +1015,7 @@ def install_launcher(pid: str) -> Path:
     udata = paths["user_data"]
     kc_path = paths["keychain"]
     kc_pass = paths["kc_pass"]
+    auto_sync = _agy_auto_sync_snippet(pid, "primary-to-profile")
 
     wrapper_path = launcher / "Contents" / "MacOS" / exe_name
     wrapper_script = f"""#!/bin/zsh
@@ -823,6 +1031,10 @@ for _ca_var in SSL_CERT_FILE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS REQUESTS_CA_BUND
   fi
 done
 unset _ca_var _ca_val
+
+# IMPORTANT: Run pre-launch auto-sync BEFORE overriding HOME so agy-profile resolves Primary HOME correctly!
+export HOME="{HOME}"
+{auto_sync}
 
 export HOME="{phome}"
 USER_DATA="{udata}"
@@ -881,20 +1093,65 @@ exec "{app_exec}" --user-data-dir="$USER_DATA" "$@"
 """
     wrapper_path.write_text(wrapper_script, encoding="utf-8")
     os.chmod(wrapper_path, 0o755)
+    _sign_launcher(launcher)
+    ok(f"Created signed lightweight launcher (with pre-launch auto-sync): {launcher}")
+    return launcher
 
-    subprocess.run(
-        ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(launcher)],
-        capture_output=True,
-    )
-    sign_res = subprocess.run(
-        ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(launcher)],
-        capture_output=True,
-        text=True,
-    )
-    if sign_res.returncode != 0:
-        warn(f"Ad-hoc codesign warning: {sign_res.stderr.strip()}")
 
-    ok(f"Created signed lightweight launcher: {launcher}")
+def install_primary_launcher(pid: str = "2") -> Path:
+    """Creates ~/Applications/Antigravity 1.app with fast profile->primary pre-launch sync without touching /Applications/Antigravity.app."""
+    pid = validate_profile_id(pid)
+    app_bundle, app_exec = find_primary_app()
+    launcher = PRIMARY_LAUNCHER_APP
+    exe_name = "Antigravity 1"
+
+    (launcher / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+    (launcher / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+
+    src_icon = app_bundle / "Contents" / "Resources" / "icon.icns"
+    if src_icon.is_file():
+        shutil.copy2(src_icon, launcher / "Contents" / "Resources" / "app.icns")
+
+    info_plist = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "Antigravity 1",
+        "CFBundleExecutable": exe_name,
+        "CFBundleIconFile": "app",
+        "CFBundleIdentifier": "local.ai-profiles.antigravity-primary",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Antigravity 1",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleVersion": "2",
+        "LSMinimumSystemVersion": "13.0",
+        "NSHighResolutionCapable": True,
+    }
+    with open(launcher / "Contents" / "Info.plist", "wb") as f:
+        plistlib.dump(info_plist, f)
+
+    auto_sync = _agy_auto_sync_snippet(pid, "profile-to-primary")
+    wrapper_path = launcher / "Contents" / "MacOS" / exe_name
+    wrapper_script = f"""#!/bin/zsh
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:{HOME}/.local/bin:{HOME}/.cargo/bin:$PATH"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+for _ca_var in SSL_CERT_FILE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS REQUESTS_CA_BUNDLE AWS_CA_BUNDLE GIT_SSL_CAINFO GRPC_DEFAULT_SSL_ROOTS_FILE_PATH PIP_CERT npm_config_cafile; do
+  _ca_val="${{(P)_ca_var:-}}"
+  if [[ -n "$_ca_val" && ( "$_ca_val" == *proxy_cert* || ! -f "$_ca_val" ) ]]; then
+    unset "$_ca_var"
+  fi
+done
+unset _ca_var _ca_val
+
+export HOME="{HOME}"
+{auto_sync}
+
+exec "{app_exec}" "$@"
+"""
+    wrapper_path.write_text(wrapper_script, encoding="utf-8")
+    os.chmod(wrapper_path, 0o755)
+    _sign_launcher(launcher)
+    ok(f"Created signed primary pre-launch sync launcher: {launcher}")
     return launcher
 
 
@@ -935,69 +1192,93 @@ def sqlite_consistent_backup(src_db: Path, dst_db: Path) -> None:
         scon.close()
 
 
-def backup_profile_state(pid: str, tag: str = "manual") -> Path:
-    paths = profile_paths(pid)
-    agy_dir = paths["gemini_dir"] / "antigravity"
+def backup_side_state(
+    gemini_dir: Path,
+    side_label: str,
+    tag: str = "manual",
+    is_stopped: bool = True,
+    keep: int = 5,
+    quiet: bool = False,
+) -> Path:
+    agy_dir = gemini_dir / "antigravity"
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    bdir = BACKUPS_ROOT / f"agy-profile-{pid}-{tag}-{ts}"
+    prefix = f"agy-{side_label}-"
+    bdir = BACKUPS_ROOT / f"{prefix}{tag}-{ts}"
     bdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(AI_PROFILES_ROOT, 0o700)
+    os.chmod(BACKUPS_ROOT, 0o700)
     os.chmod(bdir, 0o700)
 
     sum_db = agy_dir / "conversation_summaries.db"
     if sum_db.is_file():
-        sqlite_consistent_backup(sum_db, bdir / "conversation_summaries.db")
+        if is_stopped:
+            clone_file_apfs(sum_db, bdir / "conversation_summaries.db")
+            for ext in ("-wal", "-shm"):
+                wf = agy_dir / f"conversation_summaries.db{ext}"
+                if wf.is_file():
+                    clone_file_apfs(wf, bdir / f"conversation_summaries.db{ext}")
+        else:
+            sqlite_consistent_backup(sum_db, bdir / "conversation_summaries.db")
     pb_file = agy_dir / "agyhub_summaries_proto.pb"
     if pb_file.is_file():
-        shutil.copy2(pb_file, bdir / "agyhub_summaries_proto.pb")
-    cfg_file = paths["gemini_dir"] / "config" / "config.json"
+        clone_file_apfs(pb_file, bdir / "agyhub_summaries_proto.pb")
+    cfg_file = gemini_dir / "config" / "config.json"
     if cfg_file.is_file():
-        shutil.copy2(cfg_file, bdir / "config.json")
+        clone_file_apfs(cfg_file, bdir / "config.json")
 
-    ok(f"Backed up Antigravity profile '{pid}' summary DB & proto to {bdir}")
+    prune_old_backups(prefix, keep=keep)
+    if not quiet:
+        ok(f"Backed up Antigravity {side_label} summary DB & proto to {bdir} (rolling keep={keep})")
     return bdir
 
 
-def sync_history(pid: str) -> None:
-    """
-    Incremental, write-isolated conversation history migration for Antigravity 2.x:
-    1. Requires profile GUI & profile daemon to be stopped (never touches Primary).
-    2. Backs up target conversation_summaries.db & agyhub_summaries_proto.pb.
-    3. Takes online non-blocking SQLite snapshot of Primary conversation_summaries.db.
-    4. Skips any active/running conversation (status != CASCADE_RUN_STATUS_IDLE or .db-wal present).
-    5. APFS Copy-on-Write clones conversations/<cid>.db, brain/<cid>/, and annotations/<cid>.pbtxt.
-    6. Merges conversation_summaries, conversations_fts, conversation_parents, and rebuilds
-       agyhub_summaries_proto.pb so all projects show full conversation history immediately.
-    """
-    ensure_profile_stopped(pid, "sync --only history")
+def backup_profile_state(pid: str, tag: str = "manual") -> Path:
     paths = profile_paths(pid)
-    src_agy = PRIMARY_GEMINI_DIR / "antigravity"
-    dst_agy = paths["gemini_dir"] / "antigravity"
+    stopped = not (get_running_pid(paths["user_data"]) or get_daemon_pids(paths["gemini_dir"]))
+    return backup_side_state(paths["gemini_dir"], f"profile-{pid}", tag=tag, is_stopped=stopped)
+
+
+def sync_history_between(
+    src_gemini: Path,
+    dst_gemini: Path,
+    dst_side_label: str,
+    quiet: bool = False,
+) -> dict[str, int]:
+    """
+    Incremental, write-isolated conversation history merge between Antigravity instances (dst must be stopped):
+    - Fixes 0-byte leftover .db-wal false-positive skip (checkpoints non-empty stale WAL cleanly via sqlite3.backup).
+    - Syncs conversation_summaries, conversations_fts, AND conversation_parents + all child subagent .db/brain/annotations.
+    - Rebuilds agyhub_summaries_proto.pb atomically.
+    """
+    src_agy = src_gemini / "antigravity"
+    dst_agy = dst_gemini / "antigravity"
     src_sum_db = src_agy / "conversation_summaries.db"
     dst_sum_db = dst_agy / "conversation_summaries.db"
 
-    if not src_sum_db.is_file():
-        die(f"Primary {src_sum_db} not found.")
-    if not dst_sum_db.is_file():
-        die(f"Target {dst_sum_db} not found. Launch and sign into 'Antigravity {pid}' once first.")
+    if not src_sum_db.is_file() or not dst_sum_db.is_file():
+        return {"imported": 0, "fast_forwarded": 0, "children_synced": 0, "unchanged": 0}
 
-    backup_profile_state(pid, tag="pre-history-sync")
+    backup_side_state(dst_gemini, dst_side_label, tag="pre-history-sync", is_stopped=True, quiet=quiet)
 
     (dst_agy / "conversations").mkdir(parents=True, exist_ok=True)
     (dst_agy / "brain").mkdir(parents=True, exist_ok=True)
     (dst_agy / "annotations").mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="agy-primary-snap-") as snap_dir_str:
+    with tempfile.TemporaryDirectory(prefix="agy-src-snap-") as snap_dir_str:
         snap_sum = Path(snap_dir_str) / "conversation_summaries.db"
         sqlite_consistent_backup(src_sum_db, snap_sum)
-        ok("Captured online consistent SQLite snapshot of Primary conversation_summaries.db")
+        if not quiet:
+            ok(f"Captured online consistent SQLite snapshot of {src_gemini.parent.name} conversation_summaries.db")
 
         scon = sqlite3.connect(str(snap_sum))
         scon.row_factory = sqlite3.Row
-        dcon = sqlite3.connect(str(dst_sum_db))
+        dcon = sqlite3.connect(str(dst_sum_db), timeout=30.0)
         dcon.row_factory = sqlite3.Row
 
         try:
-            sum_cols = [r[1] for r in dcon.execute("PRAGMA table_info(conversation_summaries)").fetchall()]
+            src_cols_set = {r[1] for r in scon.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+            dst_cols = [r[1] for r in dcon.execute("PRAGMA table_info(conversation_summaries)").fetchall()]
+            sum_cols = [c for c in dst_cols if c in src_cols_set]
             sum_cols_sql = ", ".join(f"[{c}]" for c in sum_cols)
             sum_ph = ", ".join("?" * len(sum_cols))
 
@@ -1029,19 +1310,33 @@ def sync_history(pid: str) -> None:
                 "skipped_active": 0,
                 "conv_dbs_cloned": 0,
                 "brains_cloned": 0,
+                "children_synced": 0,
             }
 
-            def _clone_conv_artifacts(cid: str, overwrite: bool = False) -> None:
+            def _clone_conv_artifacts(cid: str, overwrite: bool = False) -> bool:
+                changed = False
                 src_cdb = src_agy / "conversations" / f"{cid}.db"
                 dst_cdb = dst_agy / "conversations" / f"{cid}.db"
                 if src_cdb.is_file() and (overwrite or not dst_cdb.exists()):
-                    clone_file_apfs(src_cdb, dst_cdb)
+                    src_wal = src_agy / "conversations" / f"{cid}.db-wal"
+                    # If idle conv still has non-empty uncheckpointed WAL, fold WAL cleanly via sqlite3.backup
+                    if src_wal.is_file() and src_wal.stat().st_size > 0:
+                        sqlite_consistent_backup(src_cdb, dst_cdb)
+                    else:
+                        clone_file_apfs(src_cdb, dst_cdb)
+                    # Remove any stale WAL/SHM on target so target reads clean .db
+                    for ext in ("-wal", "-shm"):
+                        tw = dst_agy / "conversations" / f"{cid}.db{ext}"
+                        if tw.exists():
+                            tw.unlink()
                     stats["conv_dbs_cloned"] += 1
+                    changed = True
 
                 src_ann = src_agy / "annotations" / f"{cid}.pbtxt"
                 dst_ann = dst_agy / "annotations" / f"{cid}.pbtxt"
                 if src_ann.is_file() and (overwrite or not dst_ann.exists()):
                     clone_file_apfs(src_ann, dst_ann)
+                    changed = True
 
                 src_br = src_agy / "brain" / cid
                 dst_br = dst_agy / "brain" / cid
@@ -1054,6 +1349,8 @@ def sync_history(pid: str) -> None:
                     if cp_r.returncode != 0:
                         shutil.copytree(src_br, dst_br, dirs_exist_ok=True)
                     stats["brains_cloned"] += 1
+                    changed = True
+                return changed
 
             def _copy_fts_rows(cid: str, replace: bool = False) -> None:
                 if replace:
@@ -1076,7 +1373,7 @@ def sync_history(pid: str) -> None:
                 cid = srow["conversation_id"]
                 status = srow["status"] or ""
                 not_idle = bool(srow["not_fully_idle"])
-                wal_active = (src_agy / "conversations" / f"{cid}.db-wal").exists()
+                wal_active = is_conv_wal_active(src_agy, cid)
 
                 if status != "CASCADE_RUN_STATUS_IDLE" or not_idle or wal_active:
                     stats["skipped_active"] += 1
@@ -1100,6 +1397,8 @@ def sync_history(pid: str) -> None:
                     d_steps, d_mtime = int(d_existing["step_count"] or 0), str(d_existing["last_modified_time"])
 
                     if s_steps == d_steps and s_mtime == d_mtime:
+                        # Ensure underlying .db wasn't missing
+                        _clone_conv_artifacts(cid, overwrite=False)
                         stats["unchanged"] += 1
                     elif d_steps > s_steps:
                         stats["kept_target_ahead"] += 1
@@ -1112,19 +1411,41 @@ def sync_history(pid: str) -> None:
                         _copy_fts_rows(cid, replace=True)
                         stats["fast_forwarded"] += 1
                     else:
-                        # Diverged: preserve target's version untouched
                         stats["kept_target_ahead"] += 1
 
-            # Sync conversation_parents edges where both exist in target
+            # Sync conversation_parents AND hidden child subagent .db/brain/annotations (which do NOT appear in conversation_summaries!)
             all_dst_cids = {
                 r[0] for r in dcon.execute("SELECT conversation_id FROM conversation_summaries").fetchall()
             }
-            for cp_row in scon.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
-                if cp_row[0] in all_dst_cids and cp_row[1] in all_dst_cids:
-                    dcon.execute(
-                        "INSERT OR IGNORE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
-                        (cp_row[0], cp_row[1]),
-                    )
+            existing_parents = {
+                (r[0], r[1])
+                for r in dcon.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            }
+            # Iterate in passes in case of nested depth > 1 (subagent spawning subagent)
+            src_parent_edges = scon.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            known_nodes = set(all_dst_cids) | {r[0] for r in existing_parents}
+            for _depth in range(4):
+                progressed = False
+                for child_id, parent_id in src_parent_edges:
+                    if parent_id not in known_nodes:
+                        continue
+                    if is_conv_wal_active(src_agy, child_id):
+                        continue
+                    art_changed = _clone_conv_artifacts(child_id, overwrite=False)
+                    if (child_id, parent_id) not in existing_parents:
+                        dcon.execute(
+                            "INSERT OR IGNORE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                            (child_id, parent_id),
+                        )
+                        existing_parents.add((child_id, parent_id))
+                        known_nodes.add(child_id)
+                        stats["children_synced"] += 1
+                        progressed = True
+                    elif art_changed:
+                        stats["children_synced"] += 1
+                        progressed = True
+                if not progressed:
+                    break
 
             dcon.commit()
 
@@ -1142,27 +1463,142 @@ def sync_history(pid: str) -> None:
                 f.write(proto_bytes)
             os.replace(tmp_pb, pb_dst)
 
-            ok(
-                f"Antigravity history sync -> imported={stats['imported']}, unchanged={stats['unchanged']}, "
-                f"kept_target_ahead={stats['kept_target_ahead']}, fast_forwarded={stats['fast_forwarded']} | "
-                f"conv_dbs_cloned={stats['conv_dbs_cloned']}, brains_cloned={stats['brains_cloned']} | "
-                f"skipped_active={stats['skipped_active']} | proto_entries={len(proto_rows)}"
-            )
+            if not quiet:
+                ok(
+                    f"Antigravity history sync ({src_gemini.parent.name} -> {dst_gemini.parent.name}) -> "
+                    f"imported={stats['imported']}, unchanged={stats['unchanged']}, "
+                    f"kept_target_ahead={stats['kept_target_ahead']}, fast_forwarded={stats['fast_forwarded']}, "
+                    f"children_synced={stats['children_synced']} | "
+                    f"conv_dbs_cloned={stats['conv_dbs_cloned']}, brains_cloned={stats['brains_cloned']} | "
+                    f"skipped_active={stats['skipped_active']} | proto_entries={len(proto_rows)}"
+                )
+            return stats
         finally:
             dcon.close()
             scon.close()
 
 
-def launch_profile(pid: str, extra_args: list[str]) -> None:
+def sync_history(pid: str, direction: str = "primary-to-profile", quiet: bool = False) -> dict[str, int]:
     paths = profile_paths(pid)
-    launcher = paths["launcher_app"]
-    if not launcher.is_dir():
-        die(f"Launcher {launcher} not found. Run 'init {pid}' first.")
-    rpid = get_running_pid(paths["user_data"])
-    if rpid:
-        info(f"'Antigravity {pid}' is already running (PID {rpid}).")
-        return
-    # Strip transient proxy/sandbox CA env vars from caller shell before invoking `open -na`
+    if direction == "primary-to-profile":
+        ensure_profile_stopped(pid, "sync --only history")
+        return sync_history_between(PRIMARY_GEMINI_DIR, paths["gemini_dir"], f"profile-{pid}", quiet=quiet)
+    elif direction == "profile-to-primary":
+        ensure_primary_stopped("sync --only history (profile-to-primary)")
+        return sync_history_between(paths["gemini_dir"], PRIMARY_GEMINI_DIR, "primary", quiet=quiet)
+    else:
+        die(f"Unknown direction: {direction}")
+        return {}
+
+
+def compute_sync_status(pid: str) -> dict[str, Any]:
+    """Ultra-fast (<25ms) read-only diff & running/active status between Primary and Profile <pid>."""
+    paths = profile_paths(pid)
+    p_gem = PRIMARY_GEMINI_DIR
+    s_gem = paths["gemini_dir"]
+
+    p_gui = get_running_pid(PRIMARY_USER_DATA)
+    s_gui = get_running_pid(paths["user_data"])
+    p_daemons = sorted(get_daemon_pids(p_gem))
+    s_daemons = sorted(get_daemon_pids(s_gem))
+    p_running = bool(p_gui or p_daemons)
+    s_running = bool(s_gui or s_daemons)
+
+    p_active = detect_active_tasks(p_gem, p_running)
+    s_active = detect_active_tasks(s_gem, s_running)
+
+    p2s_convs = 0
+    s2p_convs = 0
+    p2s_children = 0
+    s2p_children = 0
+    p2s_projects = 0
+    s2p_projects = 0
+
+    p_projs = set(_user_project_files(p_gem).keys())
+    s_projs = set(_user_project_files(s_gem).keys())
+    p2s_projects = len(p_projs - s_projs)
+    s2p_projects = len(s_projs - p_projs)
+
+    p_db = p_gem / "antigravity" / "conversation_summaries.db"
+    s_db = s_gem / "antigravity" / "conversation_summaries.db"
+    if p_db.is_file() and s_db.is_file():
+        pc = open_ro_sqlite(p_db)
+        sc = open_ro_sqlite(s_db)
+        try:
+            p_rows = {
+                r[0]: (str(r[1] or ""), bool(r[2]), int(r[3] or 0), str(r[4] or ""))
+                for r in pc.execute(
+                    "SELECT conversation_id, status, not_fully_idle, step_count, last_modified_time FROM conversation_summaries"
+                ).fetchall()
+            }
+            s_rows = {
+                r[0]: (str(r[1] or ""), bool(r[2]), int(r[3] or 0), str(r[4] or ""))
+                for r in sc.execute(
+                    "SELECT conversation_id, status, not_fully_idle, step_count, last_modified_time FROM conversation_summaries"
+                ).fetchall()
+            }
+            p_parents = {
+                (r[0], r[1])
+                for r in pc.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            }
+            s_parents = {
+                (r[0], r[1])
+                for r in sc.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            }
+        finally:
+            pc.close()
+            sc.close()
+
+        p_agy = p_gem / "antigravity"
+        s_agy = s_gem / "antigravity"
+
+        def _is_idle(agy: Path, cid: str, info_tuple: tuple[str, bool, int, str]) -> bool:
+            return info_tuple[0] == "CASCADE_RUN_STATUS_IDLE" and not info_tuple[1] and not is_conv_wal_active(agy, cid)
+
+        for cid, pr in p_rows.items():
+            if not _is_idle(p_agy, cid, pr):
+                continue
+            sr = s_rows.get(cid)
+            if sr is None or (pr[2] > sr[2] and sr[3] <= pr[3]):
+                p2s_convs += 1
+
+        for cid, sr in s_rows.items():
+            if not _is_idle(s_agy, cid, sr):
+                continue
+            pr = p_rows.get(cid)
+            if pr is None or (sr[2] > pr[2] and pr[3] <= sr[3]):
+                s2p_convs += 1
+
+        for child_id, parent_id in p_parents - s_parents:
+            if (parent_id in s_rows or parent_id in p_rows) and not is_conv_wal_active(p_agy, child_id):
+                p2s_children += 1
+        for child_id, parent_id in s_parents - p_parents:
+            if (parent_id in p_rows or parent_id in s_rows) and not is_conv_wal_active(s_agy, child_id):
+                s2p_children += 1
+
+    return {
+        "tool": "antigravity",
+        "profile": pid,
+        "primary_running": p_running,
+        "primary_pid": p_gui,
+        "primary_daemons": p_daemons,
+        "profile_running": s_running,
+        "profile_pid": s_gui,
+        "profile_daemons": s_daemons,
+        "primary_active_tasks": p_active,
+        "profile_active_tasks": s_active,
+        "p2s_convs": p2s_convs,
+        "p2s_children": p2s_children,
+        "p2s_projects": p2s_projects,
+        "s2p_convs": s2p_convs,
+        "s2p_children": s2p_children,
+        "s2p_projects": s2p_projects,
+        "p2s_total": p2s_convs + p2s_children + p2s_projects,
+        "s2p_total": s2p_convs + s2p_children + s2p_projects,
+    }
+
+
+def _clean_launch_env() -> dict[str, str]:
     clean_env = dict(os.environ)
     for k in (
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -1177,11 +1613,90 @@ def launch_profile(pid: str, extra_args: list[str]) -> None:
         val = clean_env.get(k, "")
         if val and ("proxy_cert" in val or not Path(val).is_file()):
             clean_env.pop(k, None)
+    return clean_env
+
+
+def launch_profile(pid: str, extra_args: list[str]) -> None:
+    paths = profile_paths(pid)
+    launcher = paths["launcher_app"]
+    if not launcher.is_dir():
+        die(f"Launcher {launcher} not found. Run 'init {pid}' first.")
+    rpid = get_running_pid(paths["user_data"])
+    if rpid:
+        info(f"'Antigravity {pid}' is already running (PID {rpid}).")
+        return
     cmd = ["/usr/bin/open", "-na", str(launcher)]
     if extra_args:
         cmd.extend(["--args", *extra_args])
-    subprocess.run(cmd, env=clean_env, check=True)
+    subprocess.run(cmd, env=_clean_launch_env(), check=True)
     ok(f"Launched 'Antigravity {pid}' via {launcher} (HOME={paths['profile_home']})")
+
+
+def launch_primary(extra_args: list[str] | None = None) -> None:
+    rpid = get_running_pid(PRIMARY_USER_DATA)
+    if rpid:
+        info(f"Primary Antigravity is already running (PID {rpid}).")
+        return
+    target_app = PRIMARY_LAUNCHER_APP if PRIMARY_LAUNCHER_APP.is_dir() else find_primary_app()[0]
+    cmd = ["/usr/bin/open", "-na", str(target_app)]
+    if extra_args:
+        cmd.extend(["--args", *extra_args])
+    subprocess.run(cmd, env=_clean_launch_env(), check=True)
+    ok(f"Launched Primary Antigravity via {target_app}")
+
+
+def run_auto_launch_sync(pid: str, direction: str) -> None:
+    paths = profile_paths(pid)
+    if direction == "primary-to-profile" and (get_running_pid(paths["user_data"]) or get_daemon_pids(paths["gemini_dir"])):
+        return
+    if direction == "profile-to-primary" and (get_running_pid(PRIMARY_USER_DATA) or get_daemon_pids(PRIMARY_GEMINI_DIR)):
+        return
+    with acquire_sync_lock(f"agy-{pid}", blocking=False) as got:
+        if not got:
+            return
+        st = compute_sync_status(pid)
+        pending = st["p2s_total"] if direction == "primary-to-profile" else st["s2p_total"]
+        if pending <= 0:
+            return
+        sync_projects(pid, direction=direction, quiet=True)
+        sync_history(pid, direction=direction, quiet=True)
+
+
+def run_bidirectional_sync(pid: str, auto_restart: bool = False, force: bool = False) -> None:
+    with acquire_sync_lock(f"agy-{pid}", blocking=True):
+        st = compute_sync_status(pid)
+        if not force:
+            if st["primary_active_tasks"]:
+                titles = ", ".join(t["title"] for t in st["primary_active_tasks"][:3])
+                die(f"Primary Antigravity has active running task(s): {titles}. Aborted to protect live work.", code=3)
+            if st["profile_active_tasks"]:
+                titles = ", ".join(t["title"] for t in st["profile_active_tasks"][:3])
+                die(f"Antigravity {pid} has active running task(s): {titles}. Aborted to protect live work.", code=3)
+
+        was_primary_running = st["primary_running"]
+        was_profile_running = st["profile_running"]
+
+        if auto_restart:
+            if was_profile_running:
+                stop_profile(pid)
+            if was_primary_running:
+                stop_primary()
+        else:
+            ensure_profile_stopped(pid, "sync --bidirectional")
+            ensure_primary_stopped("sync --bidirectional")
+
+        try:
+            sync_projects(pid, direction="primary-to-profile")
+            sync_projects(pid, direction="profile-to-primary")
+            sync_history(pid, direction="primary-to-profile")
+            sync_history(pid, direction="profile-to-primary")
+            ok("Antigravity bidirectional sync complete (Primary ⇄ Profile).")
+        finally:
+            if auto_restart:
+                if was_primary_running:
+                    launch_primary()
+                if was_profile_running:
+                    launch_profile(pid, [])
 
 
 def active_daemon_ports(gemini_dir: Path) -> list[str]:
@@ -1194,16 +1709,10 @@ def active_daemon_ports(gemini_dir: Path) -> list[str]:
             d = json.loads(hf.read_text(encoding="utf-8"))
             pid = d.get("pid")
             port = d.get("port") or hf.stem.replace("hub_", "")
-            if isinstance(pid, int):
-                try:
-                    os.kill(pid, 0)
-                    ports.append(f"port={port}(pid={pid})")
-                except ProcessLookupError:
-                    pass
-            else:
-                ports.append(f"file={hf.name}")
+            if isinstance(pid, int) and _pid_is_agy_language_server(pid):
+                ports.append(f"port={port}(pid={pid})")
         except Exception:
-            ports.append(f"file={hf.name}")
+            pass
     return ports
 
 
@@ -1363,11 +1872,25 @@ def main() -> None:
     p_init = sub.add_parser("init", help="Initialize isolated Antigravity profile & launcher")
     p_init.add_argument("profile", nargs="?", default="2")
 
-    p_sync = sub.add_parser("sync", help="On-demand sync (projects / skills / config / history)")
+    p_sync = sub.add_parser("sync", help="On-demand / bidirectional sync (projects / skills / config / history)")
     p_sync.add_argument("profile", nargs="?", default="2")
     p_sync.add_argument("--only", choices=["projects", "skills", "config", "history"], help="Sync one part")
     p_sync.add_argument("--include-history", action="store_true", help="Also sync history during full sync")
+    p_sync.add_argument(
+        "--direction",
+        choices=["primary-to-profile", "profile-to-primary", "bidirectional"],
+        default="primary-to-profile",
+        help="Sync direction (default: primary-to-profile)",
+    )
+    p_sync.add_argument("--bidirectional", action="store_true", help="Shorthand for --direction bidirectional")
+    p_sync.add_argument("--auto-restart", action="store_true", help="Gracefully stop & relaunch running instances for sync")
+    p_sync.add_argument("--auto-launch-sync", action="store_true", help="Fast non-blocking pre-launch sync hook")
+    p_sync.add_argument("--force", action="store_true", help="Ignore active-task guard during --auto-restart")
     p_sync.add_argument("--include-env", action="store_true", help="Include .env files in skills")
+
+    p_status = sub.add_parser("status", help="Show fast read-only running status, active tasks, and pending diff counts")
+    p_status.add_argument("profile", nargs="?", default="2")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_bkp = sub.add_parser("backup", help="Create consistent backup of isolated Antigravity profile")
     p_bkp.add_argument("profile", nargs="?", default="2")
@@ -1379,18 +1902,24 @@ def main() -> None:
     p_launch.add_argument("profile", nargs="?", default="2")
     p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
 
+    p_launch_p = sub.add_parser("launch-primary", help="Launch Primary Antigravity (via Antigravity 1.app if installed)")
+    p_launch_p.add_argument("extra_args", nargs=argparse.REMAINDER)
+
     p_stop = sub.add_parser("stop", help="Gracefully stop isolated Antigravity profile")
     p_stop.add_argument("profile", nargs="?", default="2")
 
-    p_ref = sub.add_parser("refresh-launcher", help="Regenerate launcher & shell/proxy env bridges without touching data")
+    p_stop_p = sub.add_parser("stop-primary", help="Gracefully stop Primary Antigravity")
+
+    p_ref = sub.add_parser("refresh-launcher", help="Regenerate Antigravity 2.app, Antigravity 1.app & proxy bridges")
     p_ref.add_argument("profile", nargs="?", default="2")
+    p_ref.add_argument("--no-primary", action="store_true", help="Skip generating Antigravity 1.app")
 
     p_uninst = sub.add_parser("uninstall", help="Remove launcher (and optionally --purge profile)")
     p_uninst.add_argument("profile", nargs="?", default="2")
     p_uninst.add_argument("--purge", action="store_true")
 
     args = parser.parse_args()
-    pid = validate_profile_id(args.profile)
+    pid = validate_profile_id(args.profile) if hasattr(args, "profile") else "2"
 
     if args.cmd == "test-keychain":
         run_keychain_isolation_selftest(pid)
@@ -1408,18 +1937,64 @@ def main() -> None:
         sync_skills_and_plugins(pid)
         disable_secondary_auto_update(pid)
         install_launcher(pid)
+        install_primary_launcher(pid)
         print()
         verify_profile(pid)
 
+    elif args.cmd == "status":
+        st = compute_sync_status(pid)
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print(f"=== Antigravity Status (Profile '{pid}') ===")
+            print(f"  Primary : {'RUNNING (PID ' + str(st['primary_pid']) + ')' if st['primary_running'] else 'STOPPED'} | active_tasks={len(st['primary_active_tasks'])}")
+            print(f"  Profile : {'RUNNING (PID ' + str(st['profile_pid']) + ')' if st['profile_running'] else 'STOPPED'} | active_tasks={len(st['profile_active_tasks'])}")
+            print(f"  Pending Primary -> Profile : {st['p2s_convs']} convs, {st['p2s_children']} subagent children, {st['p2s_projects']} projects")
+            print(f"  Pending Profile -> Primary : {st['s2p_convs']} convs, {st['s2p_children']} subagent children, {st['s2p_projects']} projects")
+
     elif args.cmd == "sync":
-        if args.only in (None, "config"):
-            sync_config(pid)
-        if args.only in (None, "projects"):
-            sync_projects(pid)
-        if args.only in (None, "skills"):
-            sync_skills_and_plugins(pid, include_env=args.include_env)
-        if args.only == "history" or (args.only is None and args.include_history):
-            sync_history(pid)
+        direction = "bidirectional" if args.bidirectional else args.direction
+        if args.auto_launch_sync:
+            if direction == "bidirectional":
+                die("--auto-launch-sync requires primary-to-profile or profile-to-primary")
+            run_auto_launch_sync(pid, direction)
+        elif direction == "bidirectional":
+            run_bidirectional_sync(pid, auto_restart=args.auto_restart, force=args.force)
+        elif direction == "profile-to-primary":
+            with acquire_sync_lock(f"agy-{pid}", blocking=True):
+                st = compute_sync_status(pid)
+                if args.auto_restart and st["primary_running"]:
+                    if not args.force and st["primary_active_tasks"]:
+                        die("Primary Antigravity has active task(s); aborting.", code=3)
+                    stop_primary()
+                try:
+                    if args.only in (None, "projects"):
+                        sync_projects(pid, direction="profile-to-primary")
+                    if args.only == "history" or args.only is None or args.include_history:
+                        sync_history(pid, direction="profile-to-primary")
+                finally:
+                    if args.auto_restart and st["primary_running"]:
+                        launch_primary()
+        else:
+            with acquire_sync_lock(f"agy-{pid}", blocking=True):
+                st = compute_sync_status(pid)
+                was_prof_running = st["profile_running"]
+                if args.auto_restart and was_prof_running:
+                    if not args.force and st["profile_active_tasks"]:
+                        die(f"Antigravity {pid} has active task(s); aborting.", code=3)
+                    stop_profile(pid)
+                try:
+                    if args.only in (None, "config"):
+                        sync_config(pid)
+                    if args.only in (None, "projects"):
+                        sync_projects(pid, direction="primary-to-profile")
+                    if args.only in (None, "skills"):
+                        sync_skills_and_plugins(pid, include_env=args.include_env)
+                    if args.only == "history" or (args.only is None and args.include_history):
+                        sync_history(pid, direction="primary-to-profile")
+                finally:
+                    if args.auto_restart and was_prof_running:
+                        launch_profile(pid, [])
 
     elif args.cmd == "backup":
         backup_profile_state(pid, tag="manual")
@@ -1431,13 +2006,22 @@ def main() -> None:
         extra = [a for a in args.extra_args if a != "--"]
         launch_profile(pid, extra)
 
+    elif args.cmd == "launch-primary":
+        extra = [a for a in args.extra_args if a != "--"]
+        launch_primary(extra)
+
     elif args.cmd == "stop":
         stop_profile(pid)
+
+    elif args.cmd == "stop-primary":
+        stop_primary()
 
     elif args.cmd == "refresh-launcher":
         setup_home_convenience_links(pid)
         disable_secondary_auto_update(pid)
         install_launcher(pid)
+        if not args.no_primary:
+            install_primary_launcher(pid)
 
     elif args.cmd == "uninstall":
         uninstall_profile(pid, purge=args.purge)

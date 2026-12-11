@@ -185,28 +185,58 @@ agy-profile verify 2
 
 ---
 
-## 6. 按需增量同步（项目 / Skills / 历史记录）
+## 6. 双向增量同步、启动前自动同步与原生悬浮按钮
 
-后续主号新增了项目、技能、插件或历史对话，随时可按需把增量合并到副号（不会覆盖副号已有新对话与登录态）：
+为了在**严格保持账号与数据库隔离**的前提下实现接近无感的记录互通，工具链提供三层互补同步机制（全链路内置**活跃 Agent 任务防误杀守卫**、**APFS 秒级 CoW 滚动备份**、以及**会话分叉防覆盖保护**）：
+
+### 6.1 启动前自动同步（无论先开主号还是先开副号）
+
+`init` / `refresh-launcher` 会同时在 `~/Applications/` 生成主、副两对轻量启动器（均不修改 `/Applications/*.app` 原版包体与签名）：
+
+- **`Codex 2.app` / `Antigravity 2.app`**：启动副号前自动执行 `<50ms` 差量快检；若有主号新空闲记录/新项目，先用只读快照拉取 `主 → 副` 再启动（**不影响正在运行的主号**）。
+- **`Codex 1.app` / `Antigravity 1.app`**：启动主号前自动执行 `<50ms` 差量快检；若有副号新空闲记录/新项目，先用只读快照拉取 `副 → 主` 再拉起原版主程序（**不影响正在运行的副号**）。
+
+### 6.2 原生 macOS 悬浮同步按钮 & 菜单栏助手（`AI Profiles Sync.app`）
+
+提供纯原生 Swift 编译的轻量级悬浮同步助手（`<300KB`、零外部依赖，支持开机自启）：
 
 ```bash
-# Codex 增量全同步（项目 + Skills + 偏好配置 + 历史）
-codex-profile stop 2
-codex-profile sync 2 --include-history
-codex-profile launch 2
-
-# 或只同步其中某一项
-codex-profile sync 2 --only projects
-codex-profile sync 2 --only skills
-codex-profile sync 2 --only config
-
-# Antigravity 增量全同步（项目 + Skills/Plugins + 配置 + 历史）
-agy-profile stop 2
-agy-profile sync 2 --include-history
-agy-profile launch 2
+# 编译、签名并加入开机登录项（LaunchAgent）
+bash ~/.ai-profiles/src/build-sync-app.sh --enable-login-item
 ```
 
-> **提示**：如果你在 Codex 中曾经重命名或移动过项目目录导致老对话没有自动归入新项目，可在 `~/.ai-profiles/project-aliases.json` 添加路径别名映射：
+- **可拖拽/贴边迷你悬浮胶囊 + 顶部菜单栏图标**：实时显示 Codex 与 Antigravity 的待同步差量；点击弹出确认气泡，可一键执行「双向同步全部」「仅双向同步 Codex / Antigravity」或「主→副（不重启主号）」。
+- **活跃任务保护守卫**：检测到任意一侧存在正在运行的 Agent 任务（Codex `inProgress` 或 Antigravity `CASCADE_RUN_STATUS_RUNNING`）时自动禁用该侧双向重启，绝不掐断正在执行的任务。
+- **退出应用静默补齐**：监听 `NSWorkspace` 退出事件；当你 `Cmd+Q` 退出某一边且另一边未运行时，后台自动把退出侧的新空闲记录静默同步到未运行侧。
+
+### 6.3 CLI 命令参考（双向 / 单向 / 差量查询）
+
+```bash
+# 极速只读查看运行状态、活跃任务与双向待同步条数（支持 --json）
+codex-profile status 2
+agy-profile status 2
+
+# 一键双向同步（自动检查活跃任务 → 优雅停启 → APFS CoW 备份 → 双向合并 → 自动恢复原窗口）
+codex-profile sync 2 --bidirectional --auto-restart
+agy-profile sync 2 --bidirectional --auto-restart
+
+# 单向同步（主 → 副，不打断运行中的主号）
+codex-profile sync 2 --direction primary-to-profile --include-history --auto-restart
+agy-profile sync 2 --direction primary-to-profile --include-history --auto-restart
+
+# 重建 1.app / 2.app 启动器（包含启动前自动同步与代理桥接）
+codex-profile refresh-launcher 2
+agy-profile refresh-launcher 2
+
+# 仅同步单项（projects / skills / config）
+codex-profile sync 2 --only skills
+agy-profile sync 2 --only skills
+```
+
+> **完整同步说明**：
+> - **Codex 跨账号自动重绑**：同步本地副本时默认自动将 `creator_user_id` 规范为目标侧当前登录账号（避免主副不同账号互看时被过滤跳过；如需严格按原账号过滤可加 `--strict-same-account`）。
+> - **Antigravity 完整子对话克隆**：自动同步 `conversation_summaries`、忽略 0 字节残留 `.db-wal` 误判，并递归克隆 `conversation_parents` 中的子 Agent 嵌套对话 `.db` 与 `brain/` 目录，同时跳过各实例自动生成的虚拟 Sidecar 项目。
+> - **路径别名映射**：如果你在 Codex 中重命名或移动过旧项目目录，可在 `~/.ai-profiles/project-aliases.json` 添加路径别名映射：
 > ```json
 > [
 >   {
@@ -267,7 +297,7 @@ agy-profile launch 2
 ```
 
 ### Q3：如何把启动器固定到 Dock？
-打开 Finder 前往 `~/Applications/`（快捷键 `Cmd + Shift + G`），直接将 `Codex 2.app` 与 `Antigravity 2.app` 拖入 Dock 即可。
+打开 Finder 前往 `~/Applications/`（快捷键 `Cmd + Shift + G`），直接将 `Codex 1.app`、`Codex 2.app`、`Antigravity 1.app`、`Antigravity 2.app` 拖入 Dock 即可（以后无论先开主号还是先开副号，启动瞬间都会自动拉取另一边最新空闲记录）。
 
 ### Q4：如何完全卸载回滚？
 不会修改任何主实例文件，随时可无痕清理：
@@ -280,6 +310,11 @@ agy-profile stop 2 && agy-profile uninstall 2
 # 彻底删除启动器及副实例全部隔离数据（包括 ~/.codex-2、~/.ag-profile-2、GUI 数据与私有钥匙串）
 codex-profile stop 2 && codex-profile uninstall 2 --purge
 agy-profile stop 2 && agy-profile uninstall 2 --purge
+
+# 如需同时卸载主号轻启动器与悬浮同步助手
+rm -rf ~/Applications/"Codex 1.app" ~/Applications/"Antigravity 1.app" ~/Applications/"AI Profiles Sync.app"
+launchctl bootout "gui/$(id -u)/local.ai-profiles.sync-hud" 2>/dev/null || true
+rm -f ~/Library/LaunchAgents/local.ai-profiles.sync-hud.plist
 ```
 
 ---
