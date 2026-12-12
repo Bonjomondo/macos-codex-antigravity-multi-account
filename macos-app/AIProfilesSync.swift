@@ -48,6 +48,8 @@ struct AgyStatus: Codable {
 struct SyncSnapshot {
     var codex: CodexStatus?
     var agy: AgyStatus?
+    var codexError: String?
+    var agyError: String?
     var updatedAt: Date = Date()
 
     var totalPending: Int {
@@ -137,12 +139,24 @@ final class ProfileSyncService {
                 let res = self.runCLI(self.codexBin, args: ["status", self.profileId, "--json"])
                 if res.exitCode == 0, let data = res.stdout.data(using: .utf8) {
                     snap.codex = try? decoder.decode(CodexStatus.self, from: data)
+                    if snap.codex == nil {
+                        snap.codexError = "JSON 解析失败"
+                    }
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).last ?? ""
+                    snap.codexError = msg.isEmpty ? "exit \(res.exitCode)" : msg
                 }
             }
             if FileManager.default.isExecutableFile(atPath: self.agyBin) {
                 let res = self.runCLI(self.agyBin, args: ["status", self.profileId, "--json"])
                 if res.exitCode == 0, let data = res.stdout.data(using: .utf8) {
                     snap.agy = try? decoder.decode(AgyStatus.self, from: data)
+                    if snap.agy == nil {
+                        snap.agyError = "JSON 解析失败"
+                    }
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).last ?? ""
+                    snap.agyError = msg.isEmpty ? "exit \(res.exitCode)" : msg
                 }
             }
             snap.updatedAt = Date()
@@ -364,11 +378,12 @@ final class SyncPopoverViewController: NSViewController {
     private let footerLabel = NSTextField(wrappingLabelWithString: "就绪")
     private let spinner = NSProgressIndicator()
 
+    private let mainStack = NSStackView()
+
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 392))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 320))
         self.view = root
 
-        let mainStack = NSStackView()
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
@@ -381,6 +396,7 @@ final class SyncPopoverViewController: NSViewController {
             mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             mainStack.topAnchor.constraint(equalTo: root.topAnchor),
             mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            root.widthAnchor.constraint(equalToConstant: 356),
         ])
 
         // Header
@@ -553,6 +569,8 @@ final class SyncPopoverViewController: NSViewController {
         btnRow.addArrangedSubview(p2sBtn)
         stack.addArrangedSubview(btnRow)
 
+        box.setContentHuggingPriority(.required, for: .vertical)
+        stack.setContentHuggingPriority(.required, for: .vertical)
         return box
     }
 
@@ -593,8 +611,9 @@ final class SyncPopoverViewController: NSViewController {
             codexBiBtn.isEnabled = !syncing && cBusy.isEmpty && (c.p2s_total > 0 || c.s2p_total > 0)
             codexP2SBtn.isEnabled = !syncing && c.profile_active_tasks.isEmpty && c.p2s_total > 0
         } else {
-            codexRunLabel.stringValue = "未检测到"
-            codexDiffLabel.stringValue = "请先安装 codex-profile"
+            codexRunLabel.stringValue = snapshot.codexError != nil ? "检测异常" : "未检测到"
+            codexDiffLabel.stringValue = snapshot.codexError ?? "请先安装 codex-profile"
+            codexDiffLabel.textColor = snapshot.codexError != nil ? .systemOrange : .secondaryLabelColor
             codexWarnLabel.isHidden = true
             codexBiBtn.isEnabled = false
             codexP2SBtn.isEnabled = false
@@ -620,8 +639,9 @@ final class SyncPopoverViewController: NSViewController {
             agyBiBtn.isEnabled = !syncing && aBusy.isEmpty && (a.p2s_total > 0 || a.s2p_total > 0)
             agyP2SBtn.isEnabled = !syncing && a.profile_active_tasks.isEmpty && a.p2s_total > 0
         } else {
-            agyRunLabel.stringValue = "未检测到"
-            agyDiffLabel.stringValue = "请先安装 agy-profile"
+            agyRunLabel.stringValue = snapshot.agyError != nil ? "检测异常" : "未检测到"
+            agyDiffLabel.stringValue = snapshot.agyError ?? "请先安装 agy-profile"
+            agyDiffLabel.textColor = snapshot.agyError != nil ? .systemOrange : .secondaryLabelColor
             agyWarnLabel.isHidden = true
             agyBiBtn.isEnabled = false
             agyP2SBtn.isEnabled = false

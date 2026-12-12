@@ -9,8 +9,8 @@ LOCAL_BIN_DIR="$HOME/.local/bin"
 [[ "$(uname -s)" == "Darwin" ]] || { echo "Error: macOS (Darwin) only." >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "Error: python3 is required." >&2; exit 1; }
 
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
-  echo "Error: Python 3.11+ is required (for built-in tomllib)." >&2
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || {
+  echo "Error: Python 3.9+ is required." >&2
   exit 1
 }
 

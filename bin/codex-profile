@@ -36,10 +36,17 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+
+try:
+    import tomllib as _tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as _tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        _tomllib = None  # type: ignore[assignment]
 
 HOME = Path.home()
 PRIMARY_CODEX_HOME = HOME / ".codex"
@@ -798,6 +805,159 @@ def rewrite_codex_home_paths(obj: Any, target_home: Path) -> Any:
     return obj
 
 
+def _split_toml_top_level(text: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_str: str | None = None
+    esc = False
+    depth = 0
+    for ch in text:
+        if in_str:
+            buf.append(ch)
+            if in_str == '"' and esc:
+                esc = False
+            elif in_str == '"' and ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            buf.append(ch)
+        elif ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _strip_toml_comment(line: str) -> str:
+    in_str: str | None = None
+    esc = False
+    for idx, ch in enumerate(line):
+        if in_str:
+            if in_str == '"' and esc:
+                esc = False
+            elif in_str == '"' and ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _parse_toml_key_path(raw: str) -> list[str]:
+    keys: list[str] = []
+    for seg in _split_toml_top_level(raw.strip(), "."):
+        s = seg.strip()
+        if not s:
+            continue
+        if s.startswith('"') and s.endswith('"'):
+            keys.append(json.loads(s))
+        elif s.startswith("'") and s.endswith("'"):
+            keys.append(s[1:-1])
+        else:
+            keys.append(s)
+    return keys
+
+
+def _parse_toml_value(raw: str) -> Any:
+    s = raw.strip()
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if s.startswith('"') and s.endswith('"'):
+        return json.loads(s)
+    if s.startswith("'") and s.endswith("'"):
+        return s[1:-1]
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_value(x) for x in _split_toml_top_level(inner, ",") if x.strip()]
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        out: dict[str, Any] = {}
+        if not inner:
+            return out
+        for pair in _split_toml_top_level(inner, ","):
+            if not pair.strip():
+                continue
+            kpart, vpart = _split_toml_top_level(pair, "=")[0], "=".join(_split_toml_top_level(pair, "=")[1:])
+            cur = out
+            kpath = _parse_toml_key_path(kpart)
+            for k in kpath[:-1]:
+                cur = cur.setdefault(k, {})
+            cur[kpath[-1]] = _parse_toml_value(vpart)
+        return out
+    try:
+        return int(s.replace("_", ""), 0)
+    except ValueError:
+        pass
+    try:
+        return float(s.replace("_", ""))
+    except ValueError:
+        return s
+
+
+def load_toml_file(path: Path) -> dict[str, Any]:
+    if _tomllib is not None:
+        with open(path, "rb") as f:
+            return _tomllib.load(f)
+    # Pure-Python fallback for stock macOS /usr/bin/python3 (Python 3.9)
+    root: dict[str, Any] = {}
+    current = root
+    lines = path.read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        line = _strip_toml_comment(lines[i]).strip()
+        i += 1
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
+            kpath = _parse_toml_key_path(line[1:-1])
+            cur = root
+            for k in kpath:
+                nxt = cur.get(k)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[k] = nxt
+                cur = nxt
+            current = cur
+            continue
+        if "=" in line:
+            eq_parts = _split_toml_top_level(line, "=")
+            kpart = eq_parts[0]
+            vpart = "=".join(eq_parts[1:]).strip()
+            # Handle multi-line arrays / inline tables
+            while (vpart.count("[") > vpart.count("]") or vpart.count("{") > vpart.count("}")) and i < len(lines):
+                vpart += " " + _strip_toml_comment(lines[i]).strip()
+                i += 1
+            kpath = _parse_toml_key_path(kpart)
+            cur = current
+            for k in kpath[:-1]:
+                nxt = cur.get(k)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[k] = nxt
+                cur = nxt
+            cur[kpath[-1]] = _parse_toml_value(vpart)
+    return root
+
+
 def sync_config(pid: str, include_custom_mcp: bool = False) -> None:
     ensure_profile_stopped(pid, "sync-config")
     paths = profile_paths(pid)
@@ -809,13 +969,11 @@ def sync_config(pid: str, include_custom_mcp: bool = False) -> None:
         warn("Primary ~/.codex/config.toml not found, skipping config sync.")
         return
 
-    with open(src_cfg_path, "rb") as f:
-        src_cfg = tomllib.load(f)
+    src_cfg = load_toml_file(src_cfg_path)
 
     target_cfg_path = target_home / "config.toml"
     if target_cfg_path.is_file():
-        with open(target_cfg_path, "rb") as f:
-            target_cfg = tomllib.load(f)
+        target_cfg = load_toml_file(target_cfg_path)
     else:
         target_cfg = {}
 
