@@ -413,8 +413,48 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             os.unlink(tmp_name)
 
 
+def _find_matching_project(
+    p: dict[str, Any],
+    by_roots: dict[tuple[str, ...], dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    by_lid: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    rt = tuple(p["rootPaths"])
+    if rt in by_roots:
+        return by_roots[rt]
+    if p["id"] in by_id:
+        return by_id[p["id"]]
+    if p["legacy_id"] in by_lid:
+        return by_lid[p["legacy_id"]]
+    return None
+
+
+def _project_needs_update(src_p: dict[str, Any], dst_p: dict[str, Any]) -> bool:
+    if src_p["rootPaths"] == dst_p["rootPaths"] and src_p["name"] == dst_p["name"]:
+        return False
+    src_u = int(src_p.get("updatedAt") or 0)
+    dst_u = int(dst_p.get("updatedAt") or 0)
+    if src_u > dst_u:
+        return True
+    if src_u == dst_u and len(src_p["rootPaths"]) > len(dst_p["rootPaths"]):
+        return True
+    return False
+
+
+def _count_pending_projects(src_projs: list[dict[str, Any]], dst_projs: list[dict[str, Any]]) -> int:
+    by_roots = {tuple(p["rootPaths"]): p for p in dst_projs}
+    by_id = {p["id"]: p for p in dst_projs}
+    by_lid = {p["legacy_id"]: p for p in dst_projs}
+    pending = 0
+    for sp in src_projs:
+        dp = _find_matching_project(sp, by_roots, by_id, by_lid)
+        if dp is None or _project_needs_update(sp, dp):
+            pending += 1
+    return pending
+
+
 def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -> int:
-    """Whitelist-merges pure-local projects from src_home into dst_home (JSON + global-state SQLite + state_5 SQLite)."""
+    """Whitelist-merges & updates pure-local projects from src_home into dst_home (JSON + global-state SQLite + state_5 SQLite)."""
     dst_home.mkdir(parents=True, exist_ok=True)
     os.chmod(dst_home, 0o700)
 
@@ -453,7 +493,7 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
     }
 
     added_json = 0
-    newly_added_lids: list[str] = []
+    updated_json = 0
     desired_front_order: list[str] = []
     for p in src_projects:
         rkey = tuple(p["rootPaths"])
@@ -470,7 +510,15 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
                 "updatedAt": p["updatedAt"],
             }
             added_json += 1
-            newly_added_lids.append(lid)
+        elif isinstance(local_projects[lid], dict) and _project_needs_update(p, local_projects[lid]):
+            local_projects[lid] = {
+                "id": lid,
+                "name": p["name"],
+                "rootPaths": p["rootPaths"],
+                "createdAt": local_projects[lid].get("createdAt", p["createdAt"]),
+                "updatedAt": p["updatedAt"],
+            }
+            updated_json += 1
         desired_front_order.append(lid)
         if lid in src_appearances and lid not in appearances:
             appearances[lid] = src_appearances[lid]
@@ -481,9 +529,10 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
     target_gs["project-appearances"] = appearances
     atomic_write_json(target_gs_path, target_gs)
 
-    # 2. If target state_5.sqlite already exists, whitelist-upsert missing projects & record host_map
+    # 2. If target state_5.sqlite already exists, upsert missing projects AND update newer multi-root edits
     target_sq = dst_home / "state_5.sqlite"
     added_sq = 0
+    updated_sq = 0
     new_host_entries: dict[str, str] = {}
     if target_sq.is_file():
         con = sqlite3.connect(str(target_sq))
@@ -492,12 +541,23 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
         ).fetchone()
         if has_table:
+            existing_projs = {
+                r[0]: {"id": r[0], "name": r[1], "updatedAt": int(r[2] or 0)}
+                for r in cur.execute("SELECT id, name, updated_at_ms FROM projects").fetchall()
+            }
             existing_rows = cur.execute(
                 "SELECT project_id, path FROM project_roots ORDER BY project_id, position ASC"
             ).fetchall()
             existing_sq_roots: dict[str, list[str]] = {}
             for ep_id, epath in existing_rows:
                 existing_sq_roots.setdefault(ep_id, []).append(epath)
+            for ep_id, info_p in existing_projs.items():
+                info_p["rootPaths"] = existing_sq_roots.get(ep_id, [])
+
+            idem_to_pid = {
+                r[0]: r[1]
+                for r in cur.execute("SELECT key, project_id FROM project_idempotency_keys").fetchall()
+            }
             known_root_tuples = {tuple(v): ep_id for ep_id, v in existing_sq_roots.items()}
             max_pos_row = cur.execute("SELECT COALESCE(MAX(position), -1) FROM projects").fetchone()
             next_pos = int(max_pos_row[0]) + 1
@@ -507,6 +567,35 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
                 if rt in known_root_tuples:
                     new_host_entries[p["legacy_id"]] = known_root_tuples[rt]
                     continue
+
+                # Check if same project already exists by id or legacy_id -> update roots/name if src is newer
+                matched_dst_pid: str | None = None
+                if p["id"] in existing_projs:
+                    matched_dst_pid = p["id"]
+                elif p["legacy_id"] in idem_to_pid and idem_to_pid[p["legacy_id"]] in existing_projs:
+                    matched_dst_pid = idem_to_pid[p["legacy_id"]]
+
+                if matched_dst_pid is not None:
+                    dst_p = existing_projs[matched_dst_pid]
+                    if _project_needs_update(p, dst_p):
+                        cur.execute(
+                            "UPDATE projects SET name=?, updated_at_ms=? WHERE id=?",
+                            (p["name"], p["updatedAt"], matched_dst_pid),
+                        )
+                        cur.execute("DELETE FROM project_roots WHERE project_id=?", (matched_dst_pid,))
+                        for idx, rpath in enumerate(p["rootPaths"]):
+                            cur.execute(
+                                "INSERT INTO project_roots (project_id, position, path) VALUES (?, ?, ?)",
+                                (matched_dst_pid, idx, rpath),
+                            )
+                        dst_p["name"] = p["name"]
+                        dst_p["rootPaths"] = list(p["rootPaths"])
+                        dst_p["updatedAt"] = p["updatedAt"]
+                        known_root_tuples[rt] = matched_dst_pid
+                        updated_sq += 1
+                    new_host_entries[p["legacy_id"]] = matched_dst_pid
+                    continue
+
                 cur.execute(
                     "INSERT OR IGNORE INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) "
                     "VALUES (?, ?, '{}', ?, ?, ?)",
@@ -530,9 +619,9 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
             con.commit()
         con.close()
 
-    # 3. Keep target .codex-global-state.sqlite aligned so Codex Desktop sidebar shows newly synced projects immediately
+    # 3. Keep target .codex-global-state.sqlite aligned so Codex Desktop sidebar shows new/updated projects immediately
     target_gs_sq = dst_home / ".codex-global-state.sqlite"
-    if target_gs_sq.is_file() and (added_json > 0 or added_sq > 0):
+    if target_gs_sq.is_file() and (added_json > 0 or updated_json > 0 or added_sq > 0 or updated_sq > 0):
         dgs = sqlite3.connect(str(target_gs_sq))
         try:
             def _load_sq(scope: str, key: str, default: Any) -> Any:
@@ -564,7 +653,9 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
             for p in src_projects:
                 rt = tuple(p["rootPaths"])
                 lid = p["legacy_id"]
-                if rt not in sq_roots and lid not in sq_lp:
+                if rt in sq_roots:
+                    continue
+                if lid not in sq_lp:
                     sq_lp[lid] = {
                         "id": lid,
                         "name": p["name"],
@@ -572,8 +663,16 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
                         "createdAt": p["createdAt"],
                         "updatedAt": p["updatedAt"],
                     }
-                if lid not in sq_order and rt not in sq_roots:
-                    sq_order.append(lid)
+                    if lid not in sq_order:
+                        sq_order.append(lid)
+                elif isinstance(sq_lp[lid], dict) and _project_needs_update(p, sq_lp[lid]):
+                    sq_lp[lid] = {
+                        "id": lid,
+                        "name": p["name"],
+                        "rootPaths": p["rootPaths"],
+                        "createdAt": sq_lp[lid].get("createdAt", p["createdAt"]),
+                        "updatedAt": p["updatedAt"],
+                    }
             _save_sq("global", "local-projects", sq_lp)
             _save_sq("global", "project-order", sq_order)
 
@@ -604,9 +703,9 @@ def sync_projects_between(src_home: Path, dst_home: Path, quiet: bool = False) -
     if not quiet:
         ok(
             f"Synced pure-local projects {src_home.name} -> {dst_home.name}: "
-            f"{len(src_projects)} checked, +{added_json} JSON, +{added_sq} SQLite"
+            f"{len(src_projects)} checked, +{added_json}/~{updated_json} JSON, +{added_sq}/~{updated_sq} SQLite"
         )
-    return max(added_json, added_sq)
+    return max(added_json + updated_json, added_sq + updated_sq)
 
 
 def sync_projects(pid: str, direction: str = "primary-to-profile", quiet: bool = False) -> int:
@@ -2176,10 +2275,10 @@ def compute_sync_status(pid: str) -> dict[str, Any]:
     s2p_projects = 0
 
     if (p_home / "state_5.sqlite").is_file() and (s_home / "state_5.sqlite").is_file():
-        p_projs = {tuple(p["rootPaths"]) for p in read_pure_local_projects(p_home)}
-        s_projs = {tuple(p["rootPaths"]) for p in read_pure_local_projects(s_home)}
-        p2s_projects = len(p_projs - s_projs)
-        s2p_projects = len(s_projs - p_projs)
+        p_projs = read_pure_local_projects(p_home)
+        s_projs = read_pure_local_projects(s_home)
+        p2s_projects = _count_pending_projects(p_projs, s_projs)
+        s2p_projects = _count_pending_projects(s_projs, p_projs)
 
         p5 = open_ro_sqlite(p_home / "state_5.sqlite")
         s5 = open_ro_sqlite(s_home / "state_5.sqlite")

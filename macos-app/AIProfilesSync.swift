@@ -398,6 +398,7 @@ final class SyncPopoverViewController: NSViewController {
             mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             root.widthAnchor.constraint(equalToConstant: 356),
         ])
+        mainStack.setHuggingPriority(.required, for: .vertical)
 
         // Header
         let headerRow = NSStackView()
@@ -658,6 +659,13 @@ final class SyncPopoverViewController: NSViewController {
             syncAllBtn.title = "双向同步空闲应用（自动跳过活跃任务）"
         } else {
             syncAllBtn.title = "一键双向同步全部 (+\(snapshot.totalPending))"
+        }
+
+        // Auto-fit popover height tightly to content so cards never stretch vertically
+        view.layoutSubtreeIfNeeded()
+        let fitHeight = ceil(mainStack.fittingSize.height)
+        if fitHeight > 100 {
+            preferredContentSize = NSSize(width: 356, height: fitHeight)
         }
     }
 
