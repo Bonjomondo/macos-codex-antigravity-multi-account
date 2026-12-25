@@ -19,15 +19,22 @@ chmod 700 "$HOME/.ai-profiles"
 
 install -m 0755 "$REPO_DIR/bin/codex-profile" "$TARGET_BIN_DIR/codex-profile"
 install -m 0755 "$REPO_DIR/bin/agy-profile" "$TARGET_BIN_DIR/agy-profile"
-if [[ -f "$REPO_DIR/macos-app/AIProfilesSync.swift" ]]; then
+install -m 0755 "$REPO_DIR/bin/ai-switcher" "$TARGET_BIN_DIR/ai-switcher"
+
+if [[ -d "$REPO_DIR/macos-app/sync-app" ]]; then
+  mkdir -p "$TARGET_SRC_DIR/sync-app"
+  install -m 0644 "$REPO_DIR/macos-app/sync-app/"*.swift "$TARGET_SRC_DIR/sync-app/"
+  install -m 0755 "$REPO_DIR/macos-app/build-sync-app.sh" "$TARGET_SRC_DIR/build-sync-app.sh"
+elif [[ -f "$REPO_DIR/macos-app/AIProfilesSync.swift" ]]; then
   install -m 0644 "$REPO_DIR/macos-app/AIProfilesSync.swift" "$TARGET_SRC_DIR/AIProfilesSync.swift"
   install -m 0755 "$REPO_DIR/macos-app/build-sync-app.sh" "$TARGET_SRC_DIR/build-sync-app.sh"
 fi
 
 ln -sfn "$TARGET_BIN_DIR/codex-profile" "$LOCAL_BIN_DIR/codex-profile"
 ln -sfn "$TARGET_BIN_DIR/agy-profile" "$LOCAL_BIN_DIR/agy-profile"
+ln -sfn "$TARGET_BIN_DIR/ai-switcher" "$LOCAL_BIN_DIR/ai-switcher"
 
-echo "✓ Installed codex-profile & agy-profile to $TARGET_BIN_DIR"
+echo "✓ Installed codex-profile, agy-profile & ai-switcher to $TARGET_BIN_DIR"
 echo "✓ Symlinked into $LOCAL_BIN_DIR"
 
 if [[ "${1:-}" == "--with-sync-app" ]]; then
@@ -36,7 +43,8 @@ fi
 
 echo ""
 echo "Next steps:"
-echo "  1. Codex dual launch        : $TARGET_BIN_DIR/codex-profile init 2 && $TARGET_BIN_DIR/codex-profile launch 2"
+echo "  1. Dual launch (Codex)      : $TARGET_BIN_DIR/codex-profile init 2 && $TARGET_BIN_DIR/codex-profile launch 2"
 echo "  2. Antigravity keychain test: $TARGET_BIN_DIR/agy-profile test-keychain 2"
-echo "  3. Antigravity dual launch  : $TARGET_BIN_DIR/agy-profile init 2 && $TARGET_BIN_DIR/agy-profile launch 2"
-echo "  4. Floating sync HUD (opt)  : bash $TARGET_SRC_DIR/build-sync-app.sh --enable-login-item"
+echo "  3. Dual launch (Antigravity): $TARGET_BIN_DIR/agy-profile init 2 && $TARGET_BIN_DIR/agy-profile launch 2"
+echo "  4. Dual-mode App v2.0.0     : bash $TARGET_SRC_DIR/build-sync-app.sh --enable-login-item"
+echo "  5. Single-instance switcher : $TARGET_BIN_DIR/ai-switcher seed 2 && $TARGET_BIN_DIR/ai-switcher mode switcher"

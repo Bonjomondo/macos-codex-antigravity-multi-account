@@ -1645,7 +1645,21 @@ def launch_primary(extra_args: list[str] | None = None) -> None:
     ok(f"Launched Primary Antigravity via {target_app}")
 
 
+def _current_operating_mode() -> str:
+    cfg = AI_PROFILES_ROOT / "settings.json"
+    if cfg.is_file():
+        try:
+            mode = json.loads(cfg.read_text(encoding="utf-8")).get("mode")
+            if mode in ("dual", "switcher"):
+                return mode
+        except Exception:
+            pass
+    return "dual"
+
+
 def run_auto_launch_sync(pid: str, direction: str) -> None:
+    if _current_operating_mode() == "switcher":
+        return
     paths = profile_paths(pid)
     if direction == "primary-to-profile" and (get_running_pid(paths["user_data"]) or get_daemon_pids(paths["gemini_dir"])):
         return

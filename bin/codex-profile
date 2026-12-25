@@ -2377,8 +2377,22 @@ def launch_primary(extra_args: list[str] | None = None) -> None:
     ok(f"Launched Primary Codex via {target_app}")
 
 
+def _current_operating_mode() -> str:
+    cfg = AI_PROFILES_ROOT / "settings.json"
+    if cfg.is_file():
+        try:
+            mode = json.loads(cfg.read_text(encoding="utf-8")).get("mode")
+            if mode in ("dual", "switcher"):
+                return mode
+        except Exception:
+            pass
+    return "dual"
+
+
 def run_auto_launch_sync(pid: str, direction: str) -> None:
     """Fast non-blocking pre-launch sync hook called by Codex 1.app / Codex 2.app."""
+    if _current_operating_mode() == "switcher":
+        return
     paths = profile_paths(pid)
     if direction == "primary-to-profile" and is_profile_running(paths["user_data"]):
         return

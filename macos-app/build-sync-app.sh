@@ -2,7 +2,6 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-SWIFT_SRC="${SRC_DIR}/AIProfilesSync.swift"
 APP_DIR="${HOME}/Applications/AI Profiles Sync.app"
 BIN_PATH="${APP_DIR}/Contents/MacOS/AI Profiles Sync"
 PLIST_PATH="${APP_DIR}/Contents/Info.plist"
@@ -13,10 +12,23 @@ if ! command -v swiftc >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Compiling native macOS app: ${APP_DIR} ..."
+ARCH="$(uname -m)"
+if [[ -d "${SRC_DIR}/sync-app" ]]; then
+  SWIFT_FILES=("${SRC_DIR}/sync-app/"*.swift)
+else
+  SWIFT_FILES=("${SRC_DIR}/"*.swift)
+fi
+
+echo "==> Compiling native macOS SwiftUI app (${ARCH}): ${APP_DIR} ..."
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-swiftc -O -framework Cocoa "${SWIFT_SRC}" -o "${BIN_PATH}"
+swiftc -O -parse-as-library \
+  -target "${ARCH}-apple-macos14.0" \
+  -framework Cocoa \
+  -framework SwiftUI \
+  -framework UserNotifications \
+  "${SWIFT_FILES[@]}" \
+  -o "${BIN_PATH}"
 chmod 755 "${BIN_PATH}"
 
 cat > "${PLIST_PATH}" <<'PLIST'
@@ -39,11 +51,11 @@ cat > "${PLIST_PATH}" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>2.0.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>14.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -54,7 +66,7 @@ PLIST
 
 /usr/bin/xattr -dr com.apple.quarantine "${APP_DIR}" 2>/dev/null || true
 /usr/bin/codesign --force --deep --sign - "${APP_DIR}"
-echo "  ✓ Built & signed ${APP_DIR}"
+echo "  ✓ Built & signed ${APP_DIR} (v2.0.0 Dual + Switcher modes)"
 
 if [[ "${1:-}" == "--enable-login-item" ]]; then
   mkdir -p "${HOME}/Library/LaunchAgents"
@@ -77,6 +89,10 @@ if [[ "${1:-}" == "--enable-login-item" ]]; then
 </plist>
 EOF
   /bin/launchctl bootout "gui/$(id -u)/local.ai-profiles.sync-hud" 2>/dev/null || true
-  /bin/launchctl bootstrap "gui/$(id -u)" "${AGENT_PLIST}" 2>/dev/null || /bin/launchctl load -w "${AGENT_PLIST}" 2>/dev/null || true
+  sleep 1
+  if ! /bin/launchctl bootstrap "gui/$(id -u)" "${AGENT_PLIST}" 2>/dev/null; then
+    sleep 1
+    /bin/launchctl bootstrap "gui/$(id -u)" "${AGENT_PLIST}" 2>/dev/null || /bin/launchctl load -w "${AGENT_PLIST}" 2>/dev/null || true
+  fi
   echo "  ✓ Installed Login Item LaunchAgent: ${AGENT_PLIST}"
 fi

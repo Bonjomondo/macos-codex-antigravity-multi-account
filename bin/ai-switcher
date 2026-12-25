@@ -1,0 +1,1829 @@
+#!/usr/bin/env python3
+"""
+ai-switcher — Dual-mode account switcher, quota monitor & live subscription tracker
+for OpenAI Codex Desktop/CLI and Google Antigravity Desktop/CLI on macOS.
+
+Reference architecture inspired by liuzhao1225/codex-account-switcher (MIT License),
+extended to coexist losslessly with Dual-Launch mode (codex-profile / agy-profile):
+  - mode = "dual"     : Dual-Launch parallel instances (Codex 1/2, Antigravity 1/2)
+  - mode = "switcher" : Single-instance safe credential switching (shared ~/.codex & ~/.gemini)
+
+Security guarantees:
+  1. All saved credential snapshots live under ~/.ai-profiles/switcher/ (0700 dirs, 0600 files).
+  2. Secrets are NEVER printed to stdout/stderr or passed on process argv (Keychain writes use
+     `/usr/bin/security -i` stdin; subscription requests use `/usr/bin/curl --config -` stdin).
+  3. Codex quota RPCs & Antigravity usage checks run strictly inside ephemeral temp HOME/CODEX_HOME
+     with file-backed token storage so background polling never mutates the live OS keyring.
+  4. Switching verifies target identity after installation and automatically rolls back the
+     previous credential on any verification or commit failure.
+  5. Active-task guard refuses to close a running Desktop app with active work unless --force.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import plistlib
+import re
+import select
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Iterator
+
+HOME = Path.home()
+AI_PROFILES_ROOT = HOME / ".ai-profiles"
+SETTINGS_FILE = AI_PROFILES_ROOT / "settings.json"
+LOCKS_ROOT = AI_PROFILES_ROOT / "locks"
+SWITCHER_ROOT = AI_PROFILES_ROOT / "switcher"
+ACCOUNTS_DIR = SWITCHER_ROOT / "accounts"
+REGISTRY_FILE = SWITCHER_ROOT / "accounts.json"
+USAGE_CACHE_FILE = SWITCHER_ROOT / "usage-cache.json"
+SUB_CACHE_FILE = SWITCHER_ROOT / "subscription-cache.json"
+AUTO_RESET_LOG = SWITCHER_ROOT / "auto-reset.jsonl"
+
+PRIMARY_CODEX_HOME = HOME / ".codex"
+PRIMARY_CODEX_AUTH = PRIMARY_CODEX_HOME / "auth.json"
+PRIMARY_CODEX_USER_DATA = HOME / "Library" / "Application Support" / "Codex"
+
+PRIMARY_GEMINI_DIR = HOME / ".gemini"
+PRIMARY_AGY_USER_DATA = HOME / "Library" / "Application Support" / "Antigravity"
+PRIMARY_AGY_CLI_TOKEN = PRIMARY_GEMINI_DIR / "antigravity-cli" / "antigravity-oauth-token"
+PRIMARY_LOGIN_KC = HOME / "Library" / "Keychains" / "login.keychain-db"
+
+KEYRING_SERVICE = "gemini"
+KEYRING_SLOT_STANDARD = "antigravity"
+KEYRING_SLOT_UNIFIED = "antigravity-unified"
+KEYRING_B64_PREFIX = "go-keyring-base64:"
+
+CODEX_APP_CANDIDATES = [
+    Path("/Applications/Codex.app"),
+    Path("/Applications/ChatGPT.app"),
+    HOME / "Applications" / "Codex.app",
+    HOME / "Applications" / "ChatGPT.app",
+]
+AGY_APP_CANDIDATES = [
+    Path("/Applications/Antigravity.app"),
+    HOME / "Applications" / "Antigravity.app",
+]
+
+CODEX_PROFILE_BIN = AI_PROFILES_ROOT / "bin" / "codex-profile"
+AGY_PROFILE_BIN = AI_PROFILES_ROOT / "bin" / "agy-profile"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "mode": "dual",  # "dual" | "switcher"
+    "showFloatingPill": True,
+    "autoQuitSync": True,
+    "showMenuBarPercentage": True,
+    "statusBarUsageWindow": "fiveHour",  # "fiveHour" | "weekly"
+    "showFiveHourUsage": True,
+    "popoverAccountRows": 5,  # 3 | 5 | 8
+    "lowUsageThreshold": None,  # None or 1..99
+    "antigravitySwitchDesktop": True,  # True: close/reopen Desktop; False: CLI keyring only
+    "autoResetEnabled": False,
+}
+
+AUTO_RESET_CHECKPOINTS = [10, 5, 1]
+AUTO_RESET_MAX_ENTRIES = 500
+AUTO_RESET_KEEP_ENTRIES = 250
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ensure_private_dirs() -> None:
+    for d in (AI_PROFILES_ROOT, LOCKS_ROOT, SWITCHER_ROOT, ACCOUNTS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, obj: Any) -> None:
+    raw = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(path, raw, 0o600)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextlib.contextmanager
+def file_lock(name: str, blocking: bool = True) -> Iterator[bool]:
+    ensure_private_dirs()
+    lock_path = LOCKS_ROOT / f"{name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    got = False
+    try:
+        try:
+            fcntl.flock(fd, flags)
+            got = True
+        except BlockingIOError:
+            got = False
+        yield got
+    finally:
+        if got:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        os.close(fd)
+
+
+# MARK: - Settings
+
+def load_settings() -> dict[str, Any]:
+    s = dict(DEFAULT_SETTINGS)
+    raw = load_json(SETTINGS_FILE, {})
+    if isinstance(raw, dict):
+        s.update(raw)
+    if s.get("mode") not in ("dual", "switcher"):
+        s["mode"] = "dual"
+    if s.get("statusBarUsageWindow") not in ("fiveHour", "weekly"):
+        s["statusBarUsageWindow"] = "fiveHour"
+    if s.get("popoverAccountRows") not in (3, 5, 8):
+        s["popoverAccountRows"] = 5
+    thr = s.get("lowUsageThreshold")
+    if thr is not None:
+        try:
+            t_int = int(thr)
+            s["lowUsageThreshold"] = t_int if 1 <= t_int <= 99 else None
+        except Exception:
+            s["lowUsageThreshold"] = None
+    return s
+
+
+def save_settings(s: dict[str, Any]) -> dict[str, Any]:
+    ensure_private_dirs()
+    merged = load_settings()
+    merged.update(s)
+    if merged.get("mode") not in ("dual", "switcher"):
+        die("mode must be 'dual' or 'switcher'")
+    if merged.get("statusBarUsageWindow") not in ("fiveHour", "weekly"):
+        merged["statusBarUsageWindow"] = "fiveHour"
+    if merged.get("popoverAccountRows") not in (3, 5, 8):
+        merged["popoverAccountRows"] = 5
+    atomic_write_json(SETTINGS_FILE, merged)
+    return merged
+
+
+# MARK: - Proxy & Subprocess Helpers
+
+def detect_system_proxy() -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        sc = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return out
+    if "HTTPSEnable : 1" in sc:
+        mh = re.search(r"HTTPSProxy\s*:\s*(\S+)", sc)
+        mp = re.search(r"HTTPSPort\s*:\s*(\d+)", sc)
+        if mh and mp:
+            url = f"http://{mh.group(1)}:{mp.group(1)}"
+            out["HTTPS_PROXY"] = url
+            out["https_proxy"] = url
+    if "HTTPEnable : 1" in sc:
+        mh = re.search(r"HTTPProxy\s*:\s*(\S+)", sc)
+        mp = re.search(r"HTTPPort\s*:\s*(\d+)", sc)
+        if mh and mp:
+            url = f"http://{mh.group(1)}:{mp.group(1)}"
+            out["HTTP_PROXY"] = url
+            out["http_proxy"] = url
+    if "HTTPS_PROXY" in out:
+        out.setdefault("ALL_PROXY", out["HTTPS_PROXY"])
+        out.setdefault("all_proxy", out["HTTPS_PROXY"])
+        out["NO_PROXY"] = "127.0.0.1,localhost,*.local"
+        out["no_proxy"] = out["NO_PROXY"]
+    return out
+
+
+def clean_subprocess_env(base: dict[str, str] | None = None, inject_proxy: bool = True) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{HOME}/.local/bin:{HOME}/.gemini/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    for k in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    ):
+        env.pop(k, None)
+    for k in (
+        "SSL_CERT_FILE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "PIP_CERT", "npm_config_cafile",
+    ):
+        val = env.get(k, "")
+        if val and ("proxy_cert" in val or not Path(val).is_file()):
+            env.pop(k, None)
+    if inject_proxy:
+        env.update(detect_system_proxy())
+    return env
+
+
+def find_codex_app() -> tuple[Path, Path] | None:
+    override = os.environ.get("CODEX_APP_PATH")
+    candidates = [Path(override)] if override else CODEX_APP_CANDIDATES
+    for app in candidates:
+        pl_path = app / "Contents" / "Info.plist"
+        if not pl_path.is_file():
+            continue
+        try:
+            with open(pl_path, "rb") as f:
+                pl = plistlib.load(f)
+            if pl.get("CFBundleIdentifier") == "com.openai.codex":
+                exe = app / "Contents" / "MacOS" / pl.get("CFBundleExecutable", "Codex")
+                if exe.is_file() and os.access(exe, os.X_OK):
+                    return app, exe
+        except Exception:
+            continue
+    return None
+
+
+def find_codex_cli() -> str | None:
+    override = os.environ.get("CODEX_CLI_PATH")
+    if override and os.access(override, os.X_OK):
+        return override
+    # Prefer CLI on PATH only if newer/present; bundled Desktop CLI always matches Desktop format
+    bundled = [
+        Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        Path("/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        HOME / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        HOME / "Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    ]
+    for p in bundled:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    found = shutil.which("codex", path=f"/opt/homebrew/bin:/usr/local/bin:{HOME}/.local/bin:/usr/bin:/bin")
+    return found
+
+
+def find_agy_app() -> tuple[Path, Path] | None:
+    override = os.environ.get("ANTIGRAVITY_APP_PATH")
+    candidates = [Path(override)] if override else AGY_APP_CANDIDATES
+    for app in candidates:
+        pl_path = app / "Contents" / "Info.plist"
+        if not pl_path.is_file():
+            continue
+        try:
+            with open(pl_path, "rb") as f:
+                pl = plistlib.load(f)
+            if pl.get("CFBundleIdentifier") == "com.google.antigravity":
+                exe = app / "Contents" / "MacOS" / pl.get("CFBundleExecutable", "Antigravity")
+                if exe.is_file() and os.access(exe, os.X_OK):
+                    return app, exe
+        except Exception:
+            continue
+    return None
+
+
+def find_agy_cli() -> str | None:
+    override = os.environ.get("ANTIGRAVITY_EXECUTABLE")
+    if override and os.access(override, os.X_OK):
+        return override
+    candidates = [
+        HOME / ".gemini" / "bin" / "agy",
+        HOME / ".local" / "bin" / "agy",
+        HOME / ".local" / "bin" / "antigravity",
+        Path("/opt/homebrew/bin/agy"),
+        Path("/opt/homebrew/bin/antigravity"),
+        Path("/usr/local/bin/agy"),
+        Path("/usr/local/bin/antigravity"),
+    ]
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    for name in ("agy", "antigravity"):
+        found = shutil.which(name, path=f"/opt/homebrew/bin:/usr/local/bin:{HOME}/.local/bin:{HOME}/.gemini/bin:/usr/bin:/bin")
+        if found:
+            return found
+    return None
+
+
+# MARK: - Process Lifecycle & Active-Task Guards
+
+def get_running_pid(user_data_dir: Path) -> int | None:
+    sl = user_data_dir / "SingletonLock"
+    if sl.is_symlink():
+        target = os.readlink(sl)
+        pid_str = target.rsplit("-", 1)[-1]
+        if pid_str.isdigit():
+            pid = int(pid_str)
+            try:
+                os.kill(pid, 0)
+                return pid
+            except ProcessLookupError:
+                return None
+            except PermissionError:
+                return pid
+    return None
+
+
+def _pid_is_agy_ls(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    comm = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return "language_server" in comm
+
+
+def get_agy_daemon_pids(gemini_dir: Path) -> list[int]:
+    ddir = gemini_dir / "antigravity" / "daemon"
+    pids: list[int] = []
+    if not ddir.is_dir():
+        return pids
+    for hf in ddir.glob("hub_*.json"):
+        try:
+            p = json.loads(hf.read_text(encoding="utf-8")).get("pid")
+            if isinstance(p, int) and _pid_is_agy_ls(p):
+                pids.append(p)
+        except Exception:
+            pass
+    return sorted(set(pids))
+
+
+def wait_pid_exit(pid: int, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.15)
+        except ProcessLookupError:
+            return True
+    return False
+
+
+def detect_codex_active_tasks(codex_home: Path, is_running: bool) -> list[dict[str, str]]:
+    if not is_running:
+        return []
+    sq5 = codex_home / "state_5.sqlite"
+    th_db = codex_home / "thread_history_1.sqlite"
+    if not sq5.is_file():
+        return []
+    now_ts = time.time()
+    active_ids: set[str] = set()
+    if th_db.is_file():
+        try:
+            con = sqlite3.connect(str(th_db), timeout=5.0)
+            con.execute("PRAGMA query_only = ON")
+            for (tid,) in con.execute(
+                "SELECT DISTINCT thread_id FROM thread_turns "
+                "WHERE status='inProgress' AND COALESCE(started_at, 0) > ?",
+                (int(now_ts - 1800),),
+            ).fetchall():
+                active_ids.add(tid)
+            con.close()
+        except Exception:
+            pass
+    tasks: list[dict[str, str]] = []
+    try:
+        con5 = sqlite3.connect(str(sq5), timeout=5.0)
+        con5.execute("PRAGMA query_only = ON")
+        rows = con5.execute(
+            "SELECT id, title, name, rollout_path FROM threads WHERE archived=0 ORDER BY updated_at DESC LIMIT 80"
+        ).fetchall()
+        con5.close()
+        for tid, title, name, rp in rows:
+            recent = bool(rp) and os.path.exists(rp) and (now_ts - os.path.getmtime(rp) < 45.0)
+            if tid in active_ids or recent:
+                label = (name or title or tid[:8]).strip().splitlines()[0][:50]
+                tasks.append({"id": tid, "title": label})
+    except Exception:
+        pass
+    return tasks
+
+
+def detect_agy_active_tasks(gemini_dir: Path, is_running: bool) -> list[dict[str, str]]:
+    if not is_running:
+        return []
+    sum_db = gemini_dir / "antigravity" / "conversation_summaries.db"
+    if not sum_db.is_file():
+        return []
+    tasks: list[dict[str, str]] = []
+    try:
+        con = sqlite3.connect(str(sum_db), timeout=5.0)
+        con.execute("PRAGMA query_only = ON")
+        rows = con.execute(
+            "SELECT conversation_id, title, status FROM conversation_summaries "
+            "WHERE status != 'CASCADE_RUN_STATUS_IDLE' OR COALESCE(not_fully_idle, 0) != 0"
+        ).fetchall()
+        con.close()
+        for cid, title, status in rows:
+            label = (title or cid[:8]).strip().splitlines()[0][:50]
+            tasks.append({"id": cid, "title": label, "status": str(status or "")})
+    except Exception:
+        pass
+    return tasks
+
+
+def close_primary_codex(timeout: float = 30.0) -> bool:
+    pid = get_running_pid(PRIMARY_CODEX_USER_DATA)
+    if not pid:
+        return False
+    os.kill(pid, signal.SIGTERM)
+    if not wait_pid_exit(pid, timeout=timeout):
+        die(f"Primary Codex (PID {pid}) did not quit within {int(timeout)}s. Account unchanged.")
+    return True
+
+
+def reopen_primary_codex() -> None:
+    found = find_codex_app()
+    if not found:
+        return
+    app_bundle, _ = found
+    env = clean_subprocess_env(inject_proxy=False)
+    subprocess.run(["/usr/bin/open", "-a", str(app_bundle)], env=env, check=False)
+
+
+def close_primary_agy(timeout: float = 20.0) -> bool:
+    pid = get_running_pid(PRIMARY_AGY_USER_DATA)
+    daemons = get_agy_daemon_pids(PRIMARY_GEMINI_DIR)
+    was_running = bool(pid or daemons)
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        if not wait_pid_exit(pid, timeout=timeout):
+            die(f"Primary Antigravity (PID {pid}) did not quit within {int(timeout)}s. Account unchanged.")
+    for dpid in get_agy_daemon_pids(PRIMARY_GEMINI_DIR):
+        try:
+            os.kill(dpid, signal.SIGTERM)
+            wait_pid_exit(dpid, timeout=8.0)
+        except ProcessLookupError:
+            pass
+    return was_running
+
+
+def reopen_primary_agy() -> None:
+    found = find_agy_app()
+    if not found:
+        return
+    app_bundle, _ = found
+    env = clean_subprocess_env(inject_proxy=False)
+    subprocess.run(["/usr/bin/open", "-a", str(app_bundle)], env=env, check=False)
+
+
+# MARK: - Credential Parsing (Never Returns or Logs Secrets)
+
+def _decode_jwt_claims(token: str | None) -> dict[str, Any]:
+    if not isinstance(token, str) or "." not in token:
+        return {}
+    parts = token.split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        b64 = parts[1]
+        b64 += "=" * (-len(b64) % 4)
+        return json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def parse_codex_auth(data: bytes) -> dict[str, Any]:
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except Exception:
+        die("Invalid Codex auth.json payload")
+    tokens = obj.get("tokens")
+    if not isinstance(tokens, dict):
+        die("Codex auth.json missing tokens object")
+    access_token = tokens.get("access_token")
+    id_token = tokens.get("id_token")
+    refresh_token = tokens.get("refresh_token")
+    selected_account_id = tokens.get("account_id")
+    if not isinstance(access_token, str) or not access_token:
+        die("Codex auth.json missing access_token")
+
+    id_claims = _decode_jwt_claims(id_token)
+    access_claims = _decode_jwt_claims(access_token)
+    id_auth = id_claims.get("https://api.openai.com/auth") if isinstance(id_claims.get("https://api.openai.com/auth"), dict) else {}
+    access_auth = access_claims.get("https://api.openai.com/auth") if isinstance(access_claims.get("https://api.openai.com/auth"), dict) else {}
+
+    token_account_id = id_auth.get("chatgpt_account_id") or selected_account_id
+    access_account_id = access_auth.get("chatgpt_account_id")
+    effective_account_id = selected_account_id or token_account_id
+    email = (id_claims.get("email") or access_claims.get("email") or "").strip() or None
+    user_id = id_auth.get("chatgpt_user_id") or id_auth.get("user_id") or access_auth.get("chatgpt_user_id") or access_auth.get("user_id")
+    plan_type = id_auth.get("chatgpt_plan_type") or access_auth.get("chatgpt_plan_type")
+    sub_until = id_auth.get("chatgpt_subscription_active_until")
+
+    is_workspace_switched = bool(
+        selected_account_id and token_account_id and selected_account_id != token_account_id
+    )
+    has_reverted_workspace = bool(
+        selected_account_id and access_account_id and access_account_id != selected_account_id
+    )
+    return {
+        "provider": "codex",
+        "email": email,
+        "account_id": effective_account_id,
+        "user_id": user_id,
+        "plan_type": plan_type,
+        "subscription_active_until": sub_until,
+        "last_refresh": obj.get("last_refresh"),
+        "has_refresh_token": bool(refresh_token),
+        "is_workspace_switched": is_workspace_switched,
+        "has_reverted_workspace": has_reverted_workspace,
+        "_access_token": access_token,
+    }
+
+
+def decode_keyring_payload(raw_str: str) -> bytes:
+    s = raw_str.strip()
+    if not s:
+        raise ValueError("Empty keyring payload")
+    if s.startswith(KEYRING_B64_PREFIX):
+        return base64.b64decode(s[len(KEYRING_B64_PREFIX):])
+    return s.encode("utf-8")
+
+
+def encode_keyring_payload(data: bytes) -> str:
+    return KEYRING_B64_PREFIX + base64.b64encode(data).decode("ascii")
+
+
+def parse_agy_token(data: bytes) -> dict[str, Any]:
+    obj = json.loads(data.decode("utf-8"))
+    tok = obj.get("token")
+    if not isinstance(tok, dict) or (not tok.get("refresh_token") and not tok.get("access_token")):
+        raise ValueError("Invalid Antigravity token object")
+    email = str(obj.get("id_token_email") or "").strip()
+    if not email:
+        raise ValueError("Missing id_token_email in Antigravity token")
+    slot = KEYRING_SLOT_UNIFIED if obj.get("unified") is True else KEYRING_SLOT_STANDARD
+    return {
+        "provider": "antigravity",
+        "email": email,
+        "account_id": email.lower(),
+        "auth_method": obj.get("auth_method"),
+        "keychain_slot": slot,
+        "expiry": tok.get("expiry"),
+    }
+
+
+# MARK: - Keychain Helpers (macOS /usr/bin/security via stdin)
+
+def read_agy_keychain_slot(env_home: Path, kc_path: Path | None, slot: str) -> bytes | None:
+    cmd = ["/usr/bin/security", "find-generic-password", "-s", KEYRING_SERVICE, "-a", slot, "-w"]
+    if kc_path is not None:
+        cmd.append(str(kc_path))
+    env = {"HOME": str(env_home), "PATH": "/usr/bin:/bin"}
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode == 44:
+        return None
+    if res.returncode != 0:
+        raise RuntimeError(f"security read failed (rc={res.returncode}): {res.stderr.strip()}")
+    return decode_keyring_payload(res.stdout)
+
+
+def read_all_agy_keychain_slots(env_home: Path, kc_path: Path | None) -> dict[str, bytes]:
+    slots: dict[str, bytes] = {}
+    for slot in (KEYRING_SLOT_UNIFIED, KEYRING_SLOT_STANDARD):
+        try:
+            data = read_agy_keychain_slot(env_home, kc_path, slot)
+            if data:
+                slots[slot] = data
+        except Exception:
+            continue
+    return slots
+
+
+def write_agy_keychain_slot(env_home: Path, kc_path: Path | None, slot: str, data: bytes) -> None:
+    encoded = encode_keyring_payload(data)
+    cmd_line = f'add-generic-password -U -s "{KEYRING_SERVICE}" -a "{slot}" -w "{encoded}"'
+    if kc_path is not None:
+        cmd_line += f' "{kc_path}"'
+    cmd_line += "\n"
+    env = {"HOME": str(env_home), "PATH": "/usr/bin:/bin"}
+    # Pass encoded secret via stdin (`security -i`) so it NEVER appears in argv / ps!
+    res = subprocess.run(["/usr/bin/security", "-i"], input=cmd_line, env=env, capture_output=True, text=True)
+    stderr_l = (res.stderr or "").lower()
+    if res.returncode != 0 or "security:" in stderr_l:
+        raise RuntimeError(f"security write failed (rc={res.returncode}): {res.stderr.strip()}")
+
+
+def delete_agy_keychain_slot(env_home: Path, kc_path: Path | None, slot: str) -> None:
+    cmd = ["/usr/bin/security", "delete-generic-password", "-s", KEYRING_SERVICE, "-a", slot]
+    if kc_path is not None:
+        cmd.append(str(kc_path))
+    env = {"HOME": str(env_home), "PATH": "/usr/bin:/bin"}
+    subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+
+def unlock_profile_keychain_if_needed(profile_home: Path, kc_path: Path) -> None:
+    pw_file = profile_home / ".agy-profile" / "kc.pass"
+    if pw_file.is_file() and kc_path.is_file():
+        pw = pw_file.read_text(encoding="utf-8").strip()
+        env = {"HOME": str(profile_home), "PATH": "/usr/bin:/bin"}
+        subprocess.run(
+            ["/usr/bin/security", "unlock-keychain", "-p", pw, str(kc_path)],
+            env=env,
+            capture_output=True,
+        )
+
+
+def read_primary_agy_active_credential() -> tuple[str | None, bytes | None]:
+    slots = read_all_agy_keychain_slots(HOME, PRIMARY_LOGIN_KC)
+    for slot in (KEYRING_SLOT_STANDARD, KEYRING_SLOT_UNIFIED):
+        if slot in slots:
+            return slot, slots[slot]
+    if PRIMARY_AGY_CLI_TOKEN.is_file():
+        return KEYRING_SLOT_STANDARD, PRIMARY_AGY_CLI_TOKEN.read_bytes()
+    return None, None
+
+
+# MARK: - Vault Registry
+
+def load_registry() -> dict[str, Any]:
+    reg = load_json(REGISTRY_FILE, {})
+    if not isinstance(reg, dict):
+        reg = {}
+    reg.setdefault("active_codex_id", None)
+    reg.setdefault("active_antigravity_id", None)
+    if not isinstance(reg.get("accounts"), list):
+        reg["accounts"] = []
+    return reg
+
+
+def save_registry(reg: dict[str, Any]) -> None:
+    ensure_private_dirs()
+    atomic_write_json(REGISTRY_FILE, reg)
+
+
+def profile_cred_path(acc_id: str, provider: str) -> Path:
+    fname = "auth.json" if provider == "codex" else "antigravity-oauth-token"
+    return ACCOUNTS_DIR / acc_id / fname
+
+
+def upsert_account(
+    reg: dict[str, Any],
+    provider: str,
+    cred_bytes: bytes,
+    meta: dict[str, Any],
+    note: str | None = None,
+    display_name: str | None = None,
+    set_active: bool = False,
+) -> dict[str, Any]:
+    acct_id = meta.get("account_id")
+    email = meta.get("email")
+    existing = None
+    for acc in reg["accounts"]:
+        if acc.get("provider") != provider:
+            continue
+        if provider == "codex":
+            if acct_id and acc.get("account_id") == acct_id:
+                existing = acc
+                break
+        else:
+            if email and str(acc.get("email") or "").lower() == email.lower():
+                existing = acc
+                break
+
+    if existing is None:
+        acc_id = str(uuid.uuid4())
+        entry = {
+            "id": acc_id,
+            "provider": provider,
+            "display_name": display_name or email or (acct_id[:12] if acct_id else "Account"),
+            "email": email,
+            "account_id": acct_id,
+            "plan_type": meta.get("plan_type"),
+            "keychain_slot": meta.get("keychain_slot"),
+            "note": note.strip() if isinstance(note, str) and note.strip() else None,
+            "created_at": now_iso(),
+            "last_used_at": now_iso() if set_active else None,
+        }
+        reg["accounts"].append(entry)
+    else:
+        entry = existing
+        acc_id = entry["id"]
+        if email:
+            entry["email"] = email
+            if not display_name and (not entry.get("display_name") or "@" in entry["display_name"]):
+                entry["display_name"] = email
+        if display_name:
+            entry["display_name"] = display_name
+        if meta.get("plan_type"):
+            entry["plan_type"] = meta["plan_type"]
+        if meta.get("keychain_slot"):
+            entry["keychain_slot"] = meta["keychain_slot"]
+        if note is not None:
+            entry["note"] = note.strip() or None
+        if set_active:
+            entry["last_used_at"] = now_iso()
+
+    atomic_write_bytes(profile_cred_path(acc_id, provider), cred_bytes, 0o600)
+    if set_active:
+        key = "active_codex_id" if provider == "codex" else "active_antigravity_id"
+        reg[key] = acc_id
+    return entry
+
+
+def sync_active_registry_identities(reg: dict[str, Any]) -> bool:
+    changed = False
+    # Codex live identity
+    if PRIMARY_CODEX_AUTH.is_file():
+        try:
+            raw = PRIMARY_CODEX_AUTH.read_bytes()
+            meta = parse_codex_auth(raw)
+            matched = next(
+                (a for a in reg["accounts"] if a.get("provider") == "codex" and a.get("account_id") == meta.get("account_id")),
+                None,
+            )
+            if matched:
+                if reg.get("active_codex_id") != matched["id"]:
+                    reg["active_codex_id"] = matched["id"]
+                    changed = True
+                if not meta.get("has_reverted_workspace"):
+                    # Keep saved snapshot refreshed if live auth.json is newer
+                    vp = profile_cred_path(matched["id"], "codex")
+                    if not vp.is_file() or vp.read_bytes() != raw:
+                        saved_meta = parse_codex_auth(vp.read_bytes()) if vp.is_file() else {}
+                        if str(meta.get("last_refresh") or "") >= str(saved_meta.get("last_refresh") or ""):
+                            atomic_write_bytes(vp, raw, 0o600)
+                if meta.get("plan_type") and matched.get("plan_type") != meta["plan_type"]:
+                    matched["plan_type"] = meta["plan_type"]
+                    changed = True
+        except Exception:
+            pass
+    # Antigravity live identity
+    try:
+        slot, raw = read_primary_agy_active_credential()
+        if raw:
+            meta = parse_agy_token(raw)
+            matched = next(
+                (a for a in reg["accounts"] if a.get("provider") == "antigravity" and str(a.get("email") or "").lower() == meta["email"].lower()),
+                None,
+            )
+            if matched:
+                if reg.get("active_antigravity_id") != matched["id"]:
+                    reg["active_antigravity_id"] = matched["id"]
+                    changed = True
+                if slot and matched.get("keychain_slot") != slot:
+                    matched["keychain_slot"] = slot
+                    changed = True
+                vp = profile_cred_path(matched["id"], "antigravity")
+                if not vp.is_file() or vp.read_bytes() != raw:
+                    atomic_write_bytes(vp, raw, 0o600)
+    except Exception:
+        pass
+    return changed
+
+
+def seed_from_existing_profiles(profile_id: str = "2") -> dict[str, Any]:
+    """Non-destructively snapshots Primary + Profile <id> credentials into the Switcher vault."""
+    with file_lock("switcher", blocking=True):
+        reg = load_registry()
+        imported: list[str] = []
+
+        # 1. Primary Codex
+        if PRIMARY_CODEX_AUTH.is_file():
+            raw = PRIMARY_CODEX_AUTH.read_bytes()
+            meta = parse_codex_auth(raw)
+            e = upsert_account(reg, "codex", raw, meta, set_active=True)
+            if not e.get("note"):
+                e["note"] = "主号"
+            imported.append(f"codex:{meta.get('email') or meta.get('account_id')}")
+
+        # 2. Secondary Codex (~/.codex-<id>/auth.json)
+        p2_auth = HOME / f".codex-{profile_id}" / "auth.json"
+        if p2_auth.is_file():
+            raw = p2_auth.read_bytes()
+            meta = parse_codex_auth(raw)
+            e = upsert_account(reg, "codex", raw, meta, set_active=False)
+            if not e.get("note"):
+                e["note"] = f"副号 {profile_id}"
+            imported.append(f"codex:{meta.get('email') or meta.get('account_id')}")
+
+        # 3. Primary Antigravity (login.keychain-db)
+        slot, raw = read_primary_agy_active_credential()
+        if raw:
+            try:
+                meta = parse_agy_token(raw)
+                if slot:
+                    meta["keychain_slot"] = slot
+                e = upsert_account(reg, "antigravity", raw, meta, set_active=True)
+                if not e.get("note"):
+                    e["note"] = "主号"
+                imported.append(f"antigravity:{meta['email']}")
+            except Exception:
+                pass
+
+        # 4. Secondary Antigravity (~/.ag-profile-<id>/Library/Keychains/agy-profile-<id>.keychain-db)
+        p2_home = HOME / f".ag-profile-{profile_id}"
+        p2_kc = p2_home / "Library" / "Keychains" / f"agy-profile-{profile_id}.keychain-db"
+        if p2_kc.is_file():
+            unlock_profile_keychain_if_needed(p2_home, p2_kc)
+            slots = read_all_agy_keychain_slots(p2_home, p2_kc)
+            for sname in (KEYRING_SLOT_UNIFIED, KEYRING_SLOT_STANDARD):
+                if sname in slots:
+                    try:
+                        meta = parse_agy_token(slots[sname])
+                        meta["keychain_slot"] = sname
+                        e = upsert_account(reg, "antigravity", slots[sname], meta, set_active=False)
+                        if not e.get("note"):
+                            e["note"] = f"副号 {profile_id}"
+                        imported.append(f"antigravity:{meta['email']}")
+                        break
+                    except Exception:
+                        continue
+
+        save_registry(reg)
+        return {"ok": True, "imported": imported, "count": len(reg["accounts"])}
+
+
+# MARK: - Quota & Live Subscription Readers (Strictly Isolated Temp Homes)
+
+def _codex_app_server_rpc(
+    codex_bin: str,
+    auth_bytes: bytes,
+    requests: list[dict[str, Any]],
+    timeout: float = 18.0,
+) -> tuple[dict[int, dict[str, Any]], bytes | None]:
+    """Runs isolated `codex app-server` with file-backed credentials & plugin sync disabled."""
+    with tempfile.TemporaryDirectory(prefix="ai-sw-codex-") as td:
+        tdp = Path(td)
+        auth_path = tdp / "auth.json"
+        atomic_write_bytes(auth_path, auth_bytes, 0o600)
+
+        env = clean_subprocess_env(inject_proxy=True)
+        env["HOME"] = td
+        env["CODEX_HOME"] = td
+
+        args = [
+            codex_bin,
+            "-c", 'cli_auth_credentials_store="file"',
+            "-c", "features.plugins=false",
+            "-c", "features.remote_plugin=false",
+            "-c", "features.apps=false",
+            "-c", "features.shell_snapshot=false",
+            "app-server",
+        ]
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+        )
+        responses: dict[int, dict[str, Any]] = {}
+        wanted_ids = {r["id"] for r in requests if "id" in r}
+        try:
+            init_msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "ai-profiles-sync", "version": "1.0"}, "capabilities": {}}},
+                {"jsonrpc": "2.0", "method": "initialized"},
+            ] + requests
+            for m in init_msgs:
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(m) + "\n")
+            proc.stdin.flush()
+
+            deadline = time.monotonic() + timeout
+            assert proc.stdout is not None
+            while time.monotonic() < deadline and not wanted_ids.issubset(responses.keys()):
+                rlist, _, _ = select.select([proc.stdout], [], [], 0.4)
+                if not rlist:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                rid = obj.get("id")
+                if isinstance(rid, int):
+                    responses[rid] = obj
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        updated_auth = auth_path.read_bytes() if auth_path.is_file() else None
+        if updated_auth == auth_bytes:
+            updated_auth = None
+        return responses, updated_auth
+
+
+def normalize_codex_rate_limits(result: dict[str, Any], expected_account_id: str | None) -> dict[str, Any]:
+    resp_acct = result.get("accountId")
+    if expected_account_id and resp_acct and resp_acct != expected_account_id:
+        raise ValueError(f"Quota account mismatch ({resp_acct} != {expected_account_id})")
+
+    by_id = result.get("rateLimitsByLimitId") or {}
+    bucket = by_id.get("codex") or result.get("rateLimits") or {}
+    windows = [w for w in (bucket.get("primary"), bucket.get("secondary")) if isinstance(w, dict)]
+
+    five_hour = None
+    weekly = None
+    for w in windows:
+        dur = w.get("windowDurationMins")
+        used = w.get("usedPercent")
+        resets_at = w.get("resetsAt")
+        if not isinstance(dur, (int, float)) or not isinstance(used, (int, float)):
+            continue
+        rem = int(max(0, min(100, round(100.0 - float(used)))))
+        entry = {
+            "remaining_percent": rem,
+            "used_percent": float(used),
+            "window_mins": int(dur),
+            "resets_at": int(resets_at) if isinstance(resets_at, (int, float)) else None,
+        }
+        if int(dur) == 300:
+            five_hour = entry
+        elif 6 * 24 * 60 <= int(dur) <= 8 * 24 * 60:
+            weekly = entry
+
+    credits_obj = bucket.get("credits") if isinstance(bucket.get("credits"), dict) else {}
+    credit_balance = None
+    if credits_obj.get("unlimited"):
+        credit_balance = "Unlimited"
+    elif credits_obj.get("hasCredits") and credits_obj.get("balance") not in (None, "", "0"):
+        credit_balance = str(credits_obj.get("balance"))
+
+    rc_obj = result.get("rateLimitResetCredits") if isinstance(result.get("rateLimitResetCredits"), dict) else {}
+    avail_count = rc_obj.get("availableCount")
+    rc_list = rc_obj.get("credits") if isinstance(rc_obj.get("credits"), list) else []
+    parsed_rc = []
+    for c in rc_list:
+        if not isinstance(c, dict):
+            continue
+        parsed_rc.append({
+            "id": str(c.get("id") or ""),
+            "status": str(c.get("status") or ""),
+            "reset_type": str(c.get("resetType") or ""),
+            "expires_at": c.get("expiresAt"),
+        })
+
+    return {
+        "provider": "codex",
+        "fetched_at": now_iso(),
+        "plan_type": bucket.get("planType"),
+        "primary_group_name": "Codex",
+        "remaining_percent": (weekly or five_hour or {}).get("remaining_percent"),
+        "resets_at": (weekly or {}).get("resets_at"),
+        "five_hour_remaining_percent": five_hour.get("remaining_percent") if five_hour else None,
+        "five_hour_resets_at": five_hour.get("resets_at") if five_hour else None,
+        "credit_balance": credit_balance,
+        "reset_credits_remaining": int(avail_count) if isinstance(avail_count, int) and avail_count >= 0 else None,
+        "reset_credits": parsed_rc,
+        "secondary_groups": [],
+        "error": None,
+    }
+
+
+def fetch_codex_usage_for_bytes(
+    auth_bytes: bytes,
+    save_refreshed_to: Path | None = None,
+) -> dict[str, Any]:
+    codex_bin = find_codex_cli()
+    if not codex_bin:
+        return {"provider": "codex", "fetched_at": now_iso(), "error": "未找到 codex CLI"}
+    meta = parse_codex_auth(auth_bytes)
+    if meta.get("has_reverted_workspace"):
+        return {"provider": "codex", "fetched_at": now_iso(), "error": "workspace_reverted"}
+    responses, updated_auth = _codex_app_server_rpc(
+        codex_bin,
+        auth_bytes,
+        [{"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}],
+        timeout=20.0,
+    )
+    if updated_auth and save_refreshed_to is not None:
+        try:
+            new_meta = parse_codex_auth(updated_auth)
+            if new_meta.get("account_id") == meta.get("account_id") and not new_meta.get("has_reverted_workspace"):
+                atomic_write_bytes(save_refreshed_to, updated_auth, 0o600)
+        except Exception:
+            pass
+
+    resp = responses.get(2)
+    if not resp or "error" in resp or not isinstance(resp.get("result"), dict):
+        err_msg = (resp.get("error") or {}).get("message") if isinstance(resp, dict) else None
+        return {"provider": "codex", "fetched_at": now_iso(), "error": err_msg or "额度读取失败"}
+    try:
+        return normalize_codex_rate_limits(resp["result"], meta.get("account_id"))
+    except Exception as exc:
+        return {"provider": "codex", "fetched_at": now_iso(), "error": str(exc)}
+
+
+def _parse_iso_to_epoch(s: Any) -> int | None:
+    if not isinstance(s, str) or not s.strip():
+        return None
+    txt = s.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        return int(dt.datetime.fromisoformat(txt).timestamp())
+    except Exception:
+        return None
+
+
+def fetch_agy_usage_for_bytes(
+    token_bytes: bytes,
+    save_refreshed_to: Path | None = None,
+) -> dict[str, Any]:
+    agy_bin = find_agy_cli()
+    if not agy_bin:
+        return {"provider": "antigravity", "fetched_at": now_iso(), "error": "未找到 agy CLI"}
+    meta = parse_agy_token(token_bytes)
+    with tempfile.TemporaryDirectory(prefix="ai-sw-agy-usage-") as td:
+        tdir = Path(td) / ".gemini" / "antigravity-cli"
+        tdir.mkdir(parents=True, exist_ok=True)
+        tok_path = tdir / "antigravity-oauth-token"
+        atomic_write_bytes(tok_path, token_bytes, 0o600)
+
+        env = clean_subprocess_env(inject_proxy=True)
+        env["HOME"] = td
+        env["USERPROFILE"] = td
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        env["AGY_UNIFIED_LOGIN"] = "0"
+
+        try:
+            res = subprocess.run([agy_bin, "usage", "--json"], env=env, cwd=td, capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            return {"provider": "antigravity", "fetched_at": now_iso(), "error": "额度查询超时"}
+
+        if save_refreshed_to is not None and tok_path.is_file():
+            upd = tok_path.read_bytes()
+            if upd != token_bytes:
+                try:
+                    new_meta = parse_agy_token(upd)
+                    if new_meta["email"].lower() == meta["email"].lower():
+                        atomic_write_bytes(save_refreshed_to, upd, 0o600)
+                except Exception:
+                    pass
+
+        if res.returncode != 0:
+            return {"provider": "antigravity", "fetched_at": now_iso(), "error": (res.stderr or res.stdout).strip()[:160] or f"exit {res.returncode}"}
+
+        try:
+            root = json.loads(res.stdout)
+        except Exception:
+            return {"provider": "antigravity", "fetched_at": now_iso(), "error": "响应解析失败"}
+        if str(root.get("status") or "").upper() != "SUCCESS":
+            return {"provider": "antigravity", "fetched_at": now_iso(), "error": str(root.get("error") or root.get("status"))}
+
+        raw_groups = ((root.get("command") or {}).get("data") or {}).get("groups") or []
+        groups: list[dict[str, Any]] = []
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            gname = str(g.get("name") or "")
+            short = "Gemini" if "gemini" in gname.lower() else ("Claude" if "claude" in gname.lower() else gname)
+            w_pct = w_rst = h_pct = h_rst = None
+            for b in g.get("buckets") or []:
+                if not isinstance(b, dict):
+                    continue
+                frac = b.get("remaining_fraction")
+                if not isinstance(frac, (int, float)):
+                    continue
+                pct = int(max(0, min(100, round(float(frac) * 100.0))))
+                rst = _parse_iso_to_epoch(b.get("reset_time"))
+                win = str(b.get("window") or "").lower()
+                bid = str(b.get("id") or "").lower()
+                if win == "weekly" or "weekly" in bid:
+                    w_pct, w_rst = pct, rst
+                elif win == "5h" or "5h" in bid:
+                    h_pct, h_rst = pct, rst
+            if w_pct is not None or h_pct is not None:
+                groups.append({
+                    "name": short,
+                    "remaining_percent": w_pct if w_pct is not None else h_pct,
+                    "resets_at": w_rst if w_pct is not None else h_rst,
+                    "five_hour_remaining_percent": h_pct,
+                    "five_hour_resets_at": h_rst,
+                })
+        if not groups:
+            return {"provider": "antigravity", "fetched_at": now_iso(), "error": "无可用额度组"}
+        prim_idx = next((i for i, g in enumerate(groups) if g["name"] == "Gemini"), 0)
+        primary = groups[prim_idx]
+        secondary = [g for i, g in enumerate(groups) if i != prim_idx]
+        return {
+            "provider": "antigravity",
+            "fetched_at": now_iso(),
+            "primary_group_name": primary["name"],
+            "remaining_percent": primary["remaining_percent"],
+            "resets_at": primary["resets_at"],
+            "five_hour_remaining_percent": primary["five_hour_remaining_percent"],
+            "five_hour_resets_at": primary["five_hour_resets_at"],
+            "credit_balance": None,
+            "reset_credits_remaining": None,
+            "reset_credits": [],
+            "secondary_groups": secondary,
+            "error": None,
+        }
+
+
+def fetch_codex_live_subscription(auth_bytes: bytes) -> dict[str, Any]:
+    meta = parse_codex_auth(auth_bytes)
+    acct_id = meta.get("account_id")
+    access_tok = meta.get("_access_token")
+    if not acct_id or not access_tok:
+        return {"fetched_at": now_iso(), "error": "缺少凭据字段"}
+    url = f"https://chatgpt.com/backend-api/subscriptions?account_id={urllib.parse.quote(acct_id)}"
+    proxy = detect_system_proxy().get("HTTPS_PROXY")
+    cmd = [
+        "/usr/bin/curl", "-sS", "--max-time", "15", "-w", "\n%{http_code}",
+        "-H", "Accept: application/json",
+        "-H", f"ChatGPT-Account-ID: {acct_id}",
+        "-H", "OpenAI-Beta: codex-1",
+        "-H", "Originator: codex-account-switcher",
+        "-H", "User-Agent: ai-profiles-sync/1.0",
+        "--config", "-",
+        url,
+    ]
+    if proxy:
+        cmd[1:1] = ["--proxy", proxy]
+    # Deliver Authorization header via stdin so bearer token never appears in argv/ps!
+    res = subprocess.run(cmd, input=f'header = "Authorization: Bearer {access_tok}"\n', capture_output=True, text=True)
+    if res.returncode != 0:
+        return {"fetched_at": now_iso(), "error": "订阅状态请求失败"}
+    parts = res.stdout.rsplit("\n", 1)
+    if len(parts) != 2:
+        return {"fetched_at": now_iso(), "error": "响应格式无效"}
+    body_str, code_str = parts[0], parts[1].strip()
+    if code_str == "401":
+        return {"fetched_at": now_iso(), "http_status": 401, "error": "登录令牌已过期 (401)"}
+    if code_str != "200":
+        return {"fetched_at": now_iso(), "http_status": int(code_str) if code_str.isdigit() else 0, "error": f"HTTP {code_str}"}
+    try:
+        payload = json.loads(body_str)
+        return {
+            "fetched_at": now_iso(),
+            "plan_type": payload.get("plan_type"),
+            "is_active": bool(payload.get("is_active")),
+            "active_until": payload.get("active_until"),
+            "will_renew": payload.get("will_renew"),
+            "is_delinquent": payload.get("is_delinquent"),
+            "error": None,
+        }
+    except Exception:
+        return {"fetched_at": now_iso(), "error": "订阅响应解析失败"}
+
+
+# MARK: - Auto-Reset Expiring Codex Reset Credits
+
+def _append_auto_reset_log(entry: dict[str, Any]) -> None:
+    ensure_private_dirs()
+    lines: list[str] = []
+    if AUTO_RESET_LOG.is_file():
+        lines = AUTO_RESET_LOG.read_text(encoding="utf-8").splitlines()
+    lines.append(json.dumps(entry, ensure_ascii=False))
+    if len(lines) > AUTO_RESET_MAX_ENTRIES:
+        lines = lines[-AUTO_RESET_KEEP_ENTRIES:]
+    atomic_write_bytes(AUTO_RESET_LOG, ("\n".join(lines) + "\n").encode("utf-8"), 0o600)
+
+
+def _load_attempted_checkpoint_keys() -> set[str]:
+    done: set[str] = set()
+    if not AUTO_RESET_LOG.is_file():
+        return done
+    for line in AUTO_RESET_LOG.read_text(encoding="utf-8").splitlines():
+        try:
+            obj = json.loads(line)
+            if obj.get("checkpoint_key"):
+                done.add(str(obj["checkpoint_key"]))
+        except Exception:
+            continue
+    return done
+
+
+def run_auto_reset_check(force_check: bool = False) -> dict[str, Any]:
+    settings = load_settings()
+    if not settings.get("autoResetEnabled") and not force_check:
+        return {"enabled": False, "events": []}
+    reg = load_registry()
+    usage_cache = load_json(USAGE_CACHE_FILE, {})
+    done_keys = _load_attempted_checkpoint_keys()
+    now_ts = time.time()
+    events: list[dict[str, Any]] = []
+
+    codex_bin = find_codex_cli()
+    if not codex_bin:
+        return {"enabled": True, "events": [], "error": "codex CLI not found"}
+
+    for acc in reg["accounts"]:
+        if acc.get("provider") != "codex":
+            continue
+        acc_id = acc["id"]
+        usage = usage_cache.get(acc_id) or {}
+        credits = usage.get("reset_credits") or []
+        cp_path = profile_cred_path(acc_id, "codex")
+        if not cp_path.is_file():
+            continue
+        for c in credits:
+            if c.get("status") != "available" or c.get("reset_type") != "codexRateLimits":
+                continue
+            exp_ts = _parse_iso_to_epoch(c.get("expires_at"))
+            cid = str(c.get("id") or "")
+            if not exp_ts or not cid:
+                continue
+            mins_left = (exp_ts - now_ts) / 60.0
+            for cp_min in AUTO_RESET_CHECKPOINTS:
+                cp_key = f"{acc_id}/{cid}/{exp_ts}/{cp_min}"
+                if cp_key in done_keys:
+                    continue
+                if mins_left <= cp_min and mins_left > 0:
+                    idem_key = str(uuid.uuid5(uuid.NAMESPACE_URL, cp_key))
+                    ev = {
+                        "timestamp": now_iso(),
+                        "event": "reset_attempt",
+                        "checkpoint_key": cp_key,
+                        "profile_id": acc_id,
+                        "account": acc.get("email") or acc.get("display_name"),
+                        "credit_id": cid,
+                        "expires_at": c.get("expires_at"),
+                        "idempotency_key": idem_key,
+                    }
+                    _append_auto_reset_log(ev)
+                    resps, upd = _codex_app_server_rpc(
+                        codex_bin,
+                        cp_path.read_bytes(),
+                        [{
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "account/rateLimitResetCredit/consume",
+                            "params": {"creditId": cid, "idempotencyKey": idem_key},
+                        }],
+                        timeout=20.0,
+                    )
+                    if upd and acc_id != reg.get("active_codex_id"):
+                        atomic_write_bytes(cp_path, upd, 0o600)
+                    r3 = resps.get(3) or {}
+                    outcome = "consumed" if "result" in r3 else f"error:{(r3.get('error') or {}).get('message', 'unknown')}"
+                    res_ev = dict(ev, timestamp=now_iso(), event="reset_result", outcome=outcome)
+                    _append_auto_reset_log(res_ev)
+                    events.append(res_ev)
+                    break
+    return {"enabled": True, "events": events}
+
+
+# MARK: - Commands: Add / Register / Switch / Manage
+
+def cmd_register_current(provider: str, note: str | None) -> dict[str, Any]:
+    with file_lock("switcher", blocking=True):
+        reg = load_registry()
+        if provider == "codex":
+            if not PRIMARY_CODEX_AUTH.is_file():
+                die("~/.codex/auth.json not found.")
+            raw = PRIMARY_CODEX_AUTH.read_bytes()
+            meta = parse_codex_auth(raw)
+            if meta.get("is_workspace_switched"):
+                die("Current Codex login is a workspace-switched copy; please sign in via 'add codex' instead.")
+            entry = upsert_account(reg, "codex", raw, meta, note=note, set_active=True)
+        else:
+            slot, raw = read_primary_agy_active_credential()
+            if not raw:
+                die("No active Antigravity credential found in login.keychain-db.")
+            meta = parse_agy_token(raw)
+            if slot:
+                meta["keychain_slot"] = slot
+            entry = upsert_account(reg, "antigravity", raw, meta, note=note, set_active=True)
+        save_registry(reg)
+        return {"ok": True, "account": entry}
+
+
+def cmd_add_browser_login(provider: str, note: str | None) -> dict[str, Any]:
+    """Isolated browser OAuth sign-in — never touches live ~/.codex/auth.json or login.keychain-db."""
+    if provider == "codex":
+        codex_bin = find_codex_cli()
+        if not codex_bin:
+            die("Could not find codex CLI.")
+        with tempfile.TemporaryDirectory(prefix="ai-sw-codex-login-") as td:
+            tdp = Path(td)
+            env = clean_subprocess_env(inject_proxy=True)
+            env["HOME"] = td
+            env["CODEX_HOME"] = td
+            cmd = [codex_bin, "-c", 'cli_auth_credentials_store="file"', "login"]
+            res = subprocess.run(cmd, env=env, timeout=300)
+            if res.returncode != 0:
+                die(f"Codex browser login failed or cancelled (exit {res.returncode}).")
+            auth_p = tdp / "auth.json"
+            if not auth_p.is_file():
+                die("Codex login did not produce auth.json.")
+            raw = auth_p.read_bytes()
+            meta = parse_codex_auth(raw)
+            with file_lock("switcher", blocking=True):
+                reg = load_registry()
+                entry = upsert_account(reg, "codex", raw, meta, note=note, set_active=False)
+                save_registry(reg)
+            return {"ok": True, "account": entry}
+    else:
+        agy_bin = find_agy_cli()
+        if not agy_bin:
+            die("Could not find agy CLI.")
+        with tempfile.TemporaryDirectory(prefix="ai-sw-agy-login-") as td:
+            tdp = Path(td)
+            env = clean_subprocess_env(inject_proxy=True)
+            env["HOME"] = td
+            env["USERPROFILE"] = td
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+            env["AGY_UNIFIED_LOGIN"] = "0"
+            for sk in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                env.pop(sk, None)
+            res = subprocess.run([agy_bin, "login"], env=env, cwd=td, timeout=300)
+            if res.returncode != 0:
+                die(f"Antigravity browser login failed or cancelled (exit {res.returncode}).")
+            tok_p = tdp / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            if not tok_p.is_file():
+                die("Antigravity login did not produce antigravity-oauth-token.")
+            raw = tok_p.read_bytes()
+            meta = parse_agy_token(raw)
+            with file_lock("switcher", blocking=True):
+                reg = load_registry()
+                entry = upsert_account(reg, "antigravity", raw, meta, note=note, set_active=False)
+                save_registry(reg)
+            return {"ok": True, "account": entry}
+
+
+def cmd_switch(provider: str, target_id: str, force: bool = False, cli_only: bool = False) -> dict[str, Any]:
+    with file_lock("switcher", blocking=True):
+        reg = load_registry()
+        target = next((a for a in reg["accounts"] if a["id"] == target_id and a["provider"] == provider), None)
+        if not target:
+            die(f"Account {target_id} ({provider}) not found.")
+        target_path = profile_cred_path(target_id, provider)
+        if not target_path.is_file():
+            die(f"Saved credential missing for {target.get('email') or target_id}.")
+        target_bytes = target_path.read_bytes()
+
+        if provider == "codex":
+            target_meta = parse_codex_auth(target_bytes)
+            if target_meta.get("has_reverted_workspace"):
+                die("该账号的保存凭据已回退到其他工作区，请重新登录后再切换。")
+
+            running_pid = get_running_pid(PRIMARY_CODEX_USER_DATA)
+            if running_pid and not force:
+                active_tasks = detect_codex_active_tasks(PRIMARY_CODEX_HOME, True)
+                if active_tasks:
+                    titles = ", ".join(t["title"] for t in active_tasks[:3])
+                    die(f"Primary Codex 正在执行任务：{titles}。已拦截切换以保护任务。", code=3)
+
+            prev_bytes = PRIMARY_CODEX_AUTH.read_bytes() if PRIMARY_CODEX_AUTH.is_file() else None
+            was_running = close_primary_codex(timeout=30.0) if running_pid else False
+
+            # Save live credential back to currently active vault profile (non-clobbering)
+            if PRIMARY_CODEX_AUTH.is_file():
+                live_bytes = PRIMARY_CODEX_AUTH.read_bytes()
+                prev_bytes = live_bytes
+                try:
+                    live_meta = parse_codex_auth(live_bytes)
+                    active_id = reg.get("active_codex_id")
+                    active_acc = next((a for a in reg["accounts"] if a["id"] == active_id), None)
+                    if active_acc and live_meta.get("account_id") == active_acc.get("account_id") and not live_meta.get("has_reverted_workspace"):
+                        atomic_write_bytes(profile_cred_path(active_id, "codex"), live_bytes, 0o600)
+                except Exception:
+                    pass
+
+            try:
+                atomic_write_bytes(PRIMARY_CODEX_AUTH, target_bytes, 0o600)
+                verify_meta = parse_codex_auth(PRIMARY_CODEX_AUTH.read_bytes())
+                if verify_meta.get("account_id") != target_meta.get("account_id"):
+                    raise RuntimeError("Target identity verification failed after write")
+                reg["active_codex_id"] = target_id
+                target["last_used_at"] = now_iso()
+                save_registry(reg)
+            except Exception as exc:
+                # Roll back previous credential immediately!
+                if prev_bytes is not None:
+                    atomic_write_bytes(PRIMARY_CODEX_AUTH, prev_bytes, 0o600)
+                if was_running:
+                    reopen_primary_codex()
+                die(f"切换失败，已自动回滚原凭据：{exc}")
+
+            if was_running:
+                reopen_primary_codex()
+            return {"ok": True, "provider": "codex", "active_id": target_id, "reopened": was_running}
+
+        else:
+            # Antigravity switching (supports both Desktop+CLI and CLI-only!)
+            settings = load_settings()
+            switch_desktop = (not cli_only) and bool(settings.get("antigravitySwitchDesktop", True))
+            target_meta = parse_agy_token(target_bytes)
+            target_slot = target_meta["keychain_slot"]
+
+            was_running = False
+            if switch_desktop:
+                agy_pid = get_running_pid(PRIMARY_AGY_USER_DATA)
+                agy_daemons = get_agy_daemon_pids(PRIMARY_GEMINI_DIR)
+                if (agy_pid or agy_daemons) and not force:
+                    active_tasks = detect_agy_active_tasks(PRIMARY_GEMINI_DIR, True)
+                    if active_tasks:
+                        titles = ", ".join(t["title"] for t in active_tasks[:3])
+                        die(f"Primary Antigravity 正在执行任务：{titles}。已拦截切换以保护任务。", code=3)
+                was_running = close_primary_agy(timeout=20.0) if (agy_pid or agy_daemons) else False
+
+            prev_slots = read_all_agy_keychain_slots(HOME, PRIMARY_LOGIN_KC)
+            prev_file_bytes = PRIMARY_AGY_CLI_TOKEN.read_bytes() if PRIMARY_AGY_CLI_TOKEN.is_file() else None
+
+            # Save live credential back to active vault entry before overwriting
+            live_slot, live_bytes = read_primary_agy_active_credential()
+            if live_bytes:
+                try:
+                    live_meta = parse_agy_token(live_bytes)
+                    active_id = reg.get("active_antigravity_id")
+                    active_acc = next((a for a in reg["accounts"] if a["id"] == active_id), None)
+                    if active_acc and str(active_acc.get("email") or "").lower() == live_meta["email"].lower():
+                        atomic_write_bytes(profile_cred_path(active_id, "antigravity"), live_bytes, 0o600)
+                        if live_slot:
+                            active_acc["keychain_slot"] = live_slot
+                except Exception:
+                    pass
+
+            other_slot = KEYRING_SLOT_STANDARD if target_slot == KEYRING_SLOT_UNIFIED else KEYRING_SLOT_UNIFIED
+            try:
+                write_agy_keychain_slot(HOME, PRIMARY_LOGIN_KC, target_slot, target_bytes)
+                if other_slot in prev_slots:
+                    delete_agy_keychain_slot(HOME, PRIMARY_LOGIN_KC, other_slot)
+                if PRIMARY_AGY_CLI_TOKEN.is_file():
+                    atomic_write_bytes(PRIMARY_AGY_CLI_TOKEN, target_bytes, 0o600)
+
+                readback = read_agy_keychain_slot(HOME, PRIMARY_LOGIN_KC, target_slot)
+                if not readback:
+                    raise RuntimeError("Keychain readback returned empty")
+                rb_meta = parse_agy_token(readback)
+                if rb_meta["email"].lower() != target_meta["email"].lower():
+                    raise RuntimeError("Keychain identity verification failed after write")
+
+                reg["active_antigravity_id"] = target_id
+                target["keychain_slot"] = target_slot
+                target["last_used_at"] = now_iso()
+                save_registry(reg)
+            except Exception as exc:
+                # Roll back previous keychain slots & fallback file!
+                for s in (KEYRING_SLOT_STANDARD, KEYRING_SLOT_UNIFIED):
+                    if s in prev_slots:
+                        try:
+                            write_agy_keychain_slot(HOME, PRIMARY_LOGIN_KC, s, prev_slots[s])
+                        except Exception:
+                            pass
+                    else:
+                        delete_agy_keychain_slot(HOME, PRIMARY_LOGIN_KC, s)
+                if prev_file_bytes is not None:
+                    atomic_write_bytes(PRIMARY_AGY_CLI_TOKEN, prev_file_bytes, 0o600)
+                if was_running:
+                    reopen_primary_agy()
+                die(f"Antigravity 切换失败，已自动回滚原钥匙串凭据：{exc}")
+
+            if was_running:
+                reopen_primary_agy()
+            return {"ok": True, "provider": "antigravity", "active_id": target_id, "reopened": was_running, "cli_only": not switch_desktop}
+
+
+# MARK: - Commands: Status / Usage / Subscriptions
+
+def cmd_status() -> dict[str, Any]:
+    settings = load_settings()
+    reg = load_registry()
+    if sync_active_registry_identities(reg):
+        save_registry(reg)
+    usage_cache = load_json(USAGE_CACHE_FILE, {})
+    sub_cache = load_json(SUB_CACHE_FILE, {})
+
+    codex_running = get_running_pid(PRIMARY_CODEX_USER_DATA) is not None
+    agy_running = bool(get_running_pid(PRIMARY_AGY_USER_DATA) or get_agy_daemon_pids(PRIMARY_GEMINI_DIR))
+
+    accounts_out = []
+    for a in reg["accounts"]:
+        aid = a["id"]
+        is_active = (
+            (a["provider"] == "codex" and aid == reg.get("active_codex_id"))
+            or (a["provider"] == "antigravity" and aid == reg.get("active_antigravity_id"))
+        )
+        reverted = False
+        cp = profile_cred_path(aid, a["provider"])
+        if a["provider"] == "codex" and cp.is_file():
+            try:
+                reverted = bool(parse_codex_auth(cp.read_bytes()).get("has_reverted_workspace"))
+            except Exception:
+                pass
+        accounts_out.append({
+            **a,
+            "is_active": is_active,
+            "workspace_reverted": reverted,
+            "usage": usage_cache.get(aid),
+            "subscription": sub_cache.get(aid),
+        })
+
+    return {
+        "settings": settings,
+        "active_codex_id": reg.get("active_codex_id"),
+        "active_antigravity_id": reg.get("active_antigravity_id"),
+        "codex_running": codex_running,
+        "agy_running": agy_running,
+        "codex_active_tasks": detect_codex_active_tasks(PRIMARY_CODEX_HOME, codex_running),
+        "agy_active_tasks": detect_agy_active_tasks(PRIMARY_GEMINI_DIR, agy_running),
+        "accounts": accounts_out,
+    }
+
+
+def cmd_refresh_usage(include_subs: bool = True, dual_mode: bool = False, profile_id: str = "2") -> dict[str, Any]:
+    if dual_mode:
+        # Read live quotas directly from Primary + Profile <id> without touching live credentials
+        tasks: list[tuple[str, Any]] = []
+        p1_codex = PRIMARY_CODEX_AUTH
+        p2_codex = HOME / f".codex-{profile_id}" / "auth.json"
+        if p1_codex.is_file():
+            raw = p1_codex.read_bytes()
+            tasks.append(("codex_primary", lambda b=raw: fetch_codex_usage_for_bytes(b)))
+            if include_subs:
+                tasks.append(("sub_codex_primary", lambda b=raw: fetch_codex_live_subscription(b)))
+        if p2_codex.is_file():
+            raw = p2_codex.read_bytes()
+            tasks.append(("codex_profile", lambda b=raw: fetch_codex_usage_for_bytes(b)))
+            if include_subs:
+                tasks.append(("sub_codex_profile", lambda b=raw: fetch_codex_live_subscription(b)))
+        _, p1_agy = read_primary_agy_active_credential()
+        if p1_agy:
+            tasks.append(("agy_primary", lambda b=p1_agy: fetch_agy_usage_for_bytes(b)))
+        p2_home = HOME / f".ag-profile-{profile_id}"
+        p2_kc = p2_home / "Library" / "Keychains" / f"agy-profile-{profile_id}.keychain-db"
+        if p2_kc.is_file():
+            unlock_profile_keychain_if_needed(p2_home, p2_kc)
+            slots = read_all_agy_keychain_slots(p2_home, p2_kc)
+            p2_agy = slots.get(KEYRING_SLOT_UNIFIED) or slots.get(KEYRING_SLOT_STANDARD)
+            if p2_agy:
+                tasks.append(("agy_profile", lambda b=p2_agy: fetch_agy_usage_for_bytes(b)))
+
+        results: dict[str, Any] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(fn): key for key, fn in tasks}
+            for fut in concurrent.futures.as_completed(futs):
+                k = futs[fut]
+                try:
+                    results[k] = fut.result()
+                except Exception as exc:
+                    results[k] = {"error": str(exc)}
+        # Also cache into dual usage summary so UI renders immediately on next open
+        dual_cache = {
+            "updated_at": now_iso(),
+            "codex_primary": results.get("codex_primary"),
+            "codex_profile": results.get("codex_profile"),
+            "agy_primary": results.get("agy_primary"),
+            "agy_profile": results.get("agy_profile"),
+            "sub_codex_primary": results.get("sub_codex_primary"),
+            "sub_codex_profile": results.get("sub_codex_profile"),
+        }
+        atomic_write_json(SWITCHER_ROOT / "dual-usage-cache.json", dual_cache)
+        return dual_cache
+
+    with file_lock("switcher-poll", blocking=False) as got:
+        if not got:
+            return {"skipped": True}
+        reg = load_registry()
+        usage_cache = load_json(USAGE_CACHE_FILE, {})
+        sub_cache = load_json(SUB_CACHE_FILE, {})
+
+        work_items: list[tuple[str, str, Any]] = []
+        for acc in reg["accounts"]:
+            aid = acc["id"]
+            prov = acc["provider"]
+            cp = profile_cred_path(aid, prov)
+            if not cp.is_file():
+                continue
+            raw = cp.read_bytes()
+            is_active = (prov == "codex" and aid == reg.get("active_codex_id")) or (
+                prov == "antigravity" and aid == reg.get("active_antigravity_id")
+            )
+            save_to = None if is_active else cp
+            if prov == "codex":
+                work_items.append(("usage", aid, lambda b=raw, s=save_to: fetch_codex_usage_for_bytes(b, save_refreshed_to=s)))
+                if include_subs:
+                    work_items.append(("sub", aid, lambda b=raw: fetch_codex_live_subscription(b)))
+            else:
+                work_items.append(("usage", aid, lambda b=raw, s=save_to: fetch_agy_usage_for_bytes(b, save_refreshed_to=s)))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(fn): (kind, aid) for kind, aid, fn in work_items}
+            for fut in concurrent.futures.as_completed(futs):
+                kind, aid = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    res = {"fetched_at": now_iso(), "error": str(exc)}
+                if kind == "usage":
+                    if res.get("error") and isinstance(usage_cache.get(aid), dict) and not usage_cache[aid].get("error"):
+                        prev = dict(usage_cache[aid])
+                        prev["refresh_error"] = res["error"]
+                        usage_cache[aid] = prev
+                    else:
+                        usage_cache[aid] = res
+                else:
+                    if res.get("error") and isinstance(sub_cache.get(aid), dict) and not sub_cache[aid].get("error"):
+                        prev = dict(sub_cache[aid])
+                        prev["refresh_error"] = res["error"]
+                        sub_cache[aid] = prev
+                    else:
+                        sub_cache[aid] = res
+
+        atomic_write_json(USAGE_CACHE_FILE, usage_cache)
+        atomic_write_json(SUB_CACHE_FILE, sub_cache)
+
+        # Optional auto-reset check if enabled
+        if load_settings().get("autoResetEnabled"):
+            try:
+                run_auto_reset_check(force_check=False)
+            except Exception:
+                pass
+        return cmd_status()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Dual-mode account switcher for Codex & Antigravity (macOS)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_mode = sub.add_parser("mode", help="Get or set operating mode (dual | switcher)")
+    p_mode.add_argument("value", nargs="?", choices=["dual", "switcher"])
+
+    p_set = sub.add_parser("settings", help="Get or update settings JSON")
+    p_set.add_argument("--set", dest="set_kv", action="append", help="key=value (JSON value)")
+
+    sub.add_parser("status", help="Emit full switcher registry, active states, cached quotas & settings JSON")
+    p_seed = sub.add_parser("seed", help="Non-destructively import Primary + Profile <id> into switcher vault")
+    p_seed.add_argument("profile", nargs="?", default="2")
+
+    p_reg = sub.add_parser("register-current", help="Register current active live credential")
+    p_reg.add_argument("provider", choices=["codex", "antigravity"])
+    p_reg.add_argument("--note", default=None)
+
+    p_add = sub.add_parser("add", help="Add new account via isolated browser OAuth login")
+    p_add.add_argument("provider", choices=["codex", "antigravity"])
+    p_add.add_argument("--note", default=None)
+
+    p_sw = sub.add_parser("switch", help="Safely switch active account with verification & rollback")
+    p_sw.add_argument("provider", choices=["codex", "antigravity"])
+    p_sw.add_argument("account_id")
+    p_sw.add_argument("--force", action="store_true")
+    p_sw.add_argument("--cli-only", action="store_true")
+
+    p_note = sub.add_parser("note", help="Update account note")
+    p_note.add_argument("account_id")
+    p_note.add_argument("text")
+
+    p_rm = sub.add_parser("remove", help="Remove account snapshot from switcher vault")
+    p_rm.add_argument("account_id")
+
+    p_mv = sub.add_parser("move", help="Reorder account up/down within its provider group")
+    p_mv.add_argument("account_id")
+    p_mv.add_argument("direction", choices=["up", "down"])
+
+    p_usage = sub.add_parser("usage", help="Refresh live quotas & ChatGPT subscriptions in isolated temp homes")
+    p_usage.add_argument("--no-subs", action="store_true")
+    p_usage.add_argument("--dual", action="store_true")
+    p_usage.add_argument("--profile", default="2")
+
+    p_dual_cache = sub.add_parser("dual-usage-cache", help="Print cached dual-mode live quotas JSON")
+
+    p_ar = sub.add_parser("auto-reset-check", help="Check/consume expiring Codex rateLimitResetCredits")
+    p_ar.add_argument("--force-check", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.cmd == "mode":
+        if args.value:
+            res = save_settings({"mode": args.value})
+            print(json.dumps({"mode": res["mode"]}, ensure_ascii=False))
+        else:
+            print(json.dumps({"mode": load_settings()["mode"]}, ensure_ascii=False))
+
+    elif args.cmd == "settings":
+        if args.set_kv:
+            patch: dict[str, Any] = {}
+            for item in args.set_kv:
+                if "=" not in item:
+                    die(f"Invalid --set item: {item}")
+                k, v = item.split("=", 1)
+                try:
+                    patch[k.strip()] = json.loads(v)
+                except Exception:
+                    patch[k.strip()] = v
+            res = save_settings(patch)
+        else:
+            res = load_settings()
+        print(json.dumps(res, ensure_ascii=False))
+
+    elif args.cmd == "status":
+        print(json.dumps(cmd_status(), ensure_ascii=False))
+
+    elif args.cmd == "seed":
+        print(json.dumps(seed_from_existing_profiles(args.profile), ensure_ascii=False))
+
+    elif args.cmd == "register-current":
+        print(json.dumps(cmd_register_current(args.provider, args.note), ensure_ascii=False))
+
+    elif args.cmd == "add":
+        print(json.dumps(cmd_add_browser_login(args.provider, args.note), ensure_ascii=False))
+
+    elif args.cmd == "switch":
+        print(json.dumps(cmd_switch(args.provider, args.account_id, force=args.force, cli_only=args.cli_only), ensure_ascii=False))
+
+    elif args.cmd == "note":
+        with file_lock("switcher", blocking=True):
+            reg = load_registry()
+            acc = next((a for a in reg["accounts"] if a["id"] == args.account_id), None)
+            if not acc:
+                die("Account not found")
+            acc["note"] = args.text.strip() or None
+            save_registry(reg)
+            print(json.dumps({"ok": True, "account": acc}, ensure_ascii=False))
+
+    elif args.cmd == "remove":
+        with file_lock("switcher", blocking=True):
+            reg = load_registry()
+            target = next((a for a in reg["accounts"] if a["id"] == args.account_id), None)
+            if not target:
+                die("Account not found")
+            if args.account_id == reg.get("active_codex_id"):
+                reg["active_codex_id"] = None
+            if args.account_id == reg.get("active_antigravity_id"):
+                reg["active_antigravity_id"] = None
+            reg["accounts"] = [a for a in reg["accounts"] if a["id"] != args.account_id]
+            save_registry(reg)
+            acc_dir = ACCOUNTS_DIR / args.account_id
+            if acc_dir.is_dir():
+                shutil.rmtree(acc_dir, ignore_errors=True)
+            print(json.dumps({"ok": True}, ensure_ascii=False))
+
+    elif args.cmd == "move":
+        with file_lock("switcher", blocking=True):
+            reg = load_registry()
+            accs = reg["accounts"]
+            idx = next((i for i, a in enumerate(accs) if a["id"] == args.account_id), None)
+            if idx is None:
+                die("Account not found")
+            prov = accs[idx]["provider"]
+            same_idxs = [i for i, a in enumerate(accs) if a["provider"] == prov]
+            pos = same_idxs.index(idx)
+            swap_pos = pos - 1 if args.direction == "up" else pos + 1
+            if 0 <= swap_pos < len(same_idxs):
+                j = same_idxs[swap_pos]
+                accs[idx], accs[j] = accs[j], accs[idx]
+                save_registry(reg)
+            print(json.dumps({"ok": True}, ensure_ascii=False))
+
+    elif args.cmd == "usage":
+        print(json.dumps(cmd_refresh_usage(include_subs=not args.no_subs, dual_mode=args.dual, profile_id=args.profile), ensure_ascii=False))
+
+    elif args.cmd == "dual-usage-cache":
+        print(json.dumps(load_json(SWITCHER_ROOT / "dual-usage-cache.json", {}), ensure_ascii=False))
+
+    elif args.cmd == "auto-reset-check":
+        print(json.dumps(run_auto_reset_check(force_check=args.force_check), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

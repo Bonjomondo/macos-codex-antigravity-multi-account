@@ -1,12 +1,10 @@
-# macOS Codex & Antigravity 2.x 同用户双开与隔离同步方案
+# macOS Codex & Antigravity 2.x 双模多账号管理方案（双开并行 + 单实例切换）
 
-在 **同一个 macOS 系统用户** 下同时运行多个 **OpenAI Codex 桌面端** 与 **Google Antigravity 2.x 桌面端** 实例：
+在 **同一个 macOS 系统用户** 下同时支持两种可随时在设置中切换的多账号工作模式（Codex 桌面端 + Google Antigravity 2.x 桌面端）：
 
-- **同屏多号并行**：2 个 Codex + 2 个 Antigravity（或更多）同时在线，分别消耗各自个人订阅/账号额度，无需切换 macOS 系统用户，也不依赖 GCP ADC / API Key 替代。
-- **主实例零侵入**：原生安装的主程序、`~/.codex`、`~/.gemini`、主钥匙串 `login.keychain-db` 全程只读不动，不影响正在运行的长耗时 Agent 任务。
-- **源码与技能共享、写入隔离**：共享同一份本地项目文件夹；通过 APFS 写时复制（`cp -cR`）克隆全部 Skills 与 Plugins，**0 额外磁盘块占用**且彻底解耦软链接写冲突，自动剔除 `.env` 与硬编码主目录路径。
-- **项目列表 & 历史会话可增量同步**：支持一键迁移左侧项目索引与历史对话，采用 **SQLite 在线一致性快照 + 按需增量合并 + 分叉双保留**，重复执行幂等无重复。
-- **随时可回滚卸载**：提供轻量化 `.app` 启动器（几 KB，随主程序自动同步更新）与 `--purge` 一键无痕清理。
+- **模式 A：`双开并行模式`（`dual`，默认）** — `Codex 1/2.app` + `Antigravity 1/2.app` 同屏双号同时在线，分别消耗各自额度，内置启动前自动同步、退出静默补齐、悬浮球一键双向同步与活跃任务防误杀守卫。
+- **模式 B：`单实例切换模式`（`switcher`，参考 [`liuzhao1225/codex-account-switcher`](https://github.com/liuzhao1225/codex-account-switcher)）** — 平时只开一个 Codex 与一个 Antigravity，共享同一份 `~/.codex` 与 `~/.gemini`（**零同步、零重复记录**），点击账号即可安全原子切号、校验身份并自动回滚，支持实时 5h/7d 额度条、ChatGPT 订阅到期/续费状态与 Antigravity 双槽位钥匙串（`antigravity` / `antigravity-unified`）。
+- **主实例零侵入 & 零依赖**：兼容 macOS 原生 `/usr/bin/python3`（3.9+）与 Xcode Command Line Tools `swiftc`，无任何第三方包依赖；原生安装的主程序与主钥匙串全程受原子回滚保护，随时可回滚卸载。
 
 ---
 
@@ -17,10 +15,11 @@
 3. [前置条件与安装](#3-前置条件与安装)
 4. [阶段一：部署 Codex 双开](#4-阶段一部署-codex-双开)
 5. [阶段二：部署 Antigravity 2.x 双开](#5-阶段二部署-antigravity-2x-双开)
-6. [按需增量同步（项目 / Skills / 历史记录）](#6-按需增量同步项目--skills--历史记录)
-7. [多实例并行防踩踏协作规范](#7-多实例并行防踩踏协作规范)
-8. [上线验收清单（8 项实测）](#8-上线验收清单8-项实测)
-9. [常见问题与卸载回滚](#9-常见问题与卸载回滚)
+6. [双向增量同步、启动前自动同步与原生悬浮按钮](#6-双向增量同步启动前自动同步与原生悬浮按钮)
+7. [单实例切换模式（`ai-switcher` + v2.0.0 设置切换）](#7-单实例切换模式ai-switcher--v200-设置切换)
+8. [多实例并行防踩踏协作规范](#8-多实例并行防踩踏协作规范)
+9. [上线验收清单（8 项实测）](#9-上线验收清单8-项实测)
+10. [常见问题与卸载回滚](#10-常见问题与卸载回滚)
 
 ---
 
@@ -58,8 +57,9 @@
 ## 3. 前置条件与安装
 
 ### 环境要求
-- macOS（推荐 APFS 文件系统，macOS 13+，Apple Silicon / Intel 均可）
-- Python **3.11+**（用于内置 `tomllib` 解析 `config.toml`）
+- macOS（推荐 APFS 文件系统，macOS 14+ 支持原生 v2.0.0 双模 SwiftUI 助手，Apple Silicon / Intel 均可）
+- Python **3.9+**（已内置纯 Python TOML fallback，兼容 macOS 自带 `/usr/bin/python3`）
+- （可选，编译 `AI Profiles Sync.app` v2.0.0）Xcode Command Line Tools（`xcode-select --install`）
 - 已安装 Codex 桌面端（`com.openai.codex`）和/或 Google Antigravity 桌面端（`com.google.antigravity`）
 
 ### 安装步骤
@@ -68,9 +68,12 @@
 git clone https://github.com/Bonjomondo/macos-codex-antigravity-multi-account.git
 cd macos-codex-antigravity-multi-account
 
-# 审查脚本内容后执行安装（仅安装到 ~/.ai-profiles/bin 并软链至 ~/.local/bin，无需 sudo）
+# 审查脚本内容后执行安装（安装 codex-profile / agy-profile / ai-switcher 到 ~/.ai-profiles/bin 并软链至 ~/.local/bin，无需 sudo）
 chmod +x install.sh
 ./install.sh
+
+# 如需一并编译并启用原生双模菜单栏/悬浮球助手 v2.0.0（开机自启）：
+./install.sh --with-sync-app
 ```
 
 确保 `~/.local/bin` 在你的 `PATH` 中（如未添加，可写入 `~/.zshrc`）：
@@ -248,7 +251,69 @@ agy-profile sync 2 --only skills
 
 ---
 
-## 7. 多实例并行防踩踏协作规范
+## 7. 单实例切换模式（`ai-switcher` + v2.0.0 设置切换）
+
+参考 [`liuzhao1225/codex-account-switcher`](https://github.com/liuzhao1225/codex-account-switcher) 实现，支持在同一桌面助手（`AI Profiles Sync.app` v2.0.0）中随时在 **双开并行 (`dual`)** 与 **单实例切换 (`switcher`)** 两种模式间无损切换。
+
+### 7.1 两种模式对比
+
+| 维度 | `dual`（双开并行模式） | `switcher`（单实例切换模式） |
+| :--- | :--- | :--- |
+| **同时在线** | 两个账号同时在线（`1.app` / `2.app`） | 单实例运行（只用主程序） |
+| **项目与对话** | 需启动前自动同步或一键双向同步 | 共享同一份 `~/.codex` / `~/.gemini`，**零同步零重复** |
+| **账号切换** | 无需切换 | 优雅停启 + 原子替换凭据 + 身份回读校验 + 失败自动回滚 |
+| **实时额度** | 主/副号 5h/7d 紧凑额度条 | 完整 5h/7d 进度条、reset 倒计时、点数、ChatGPT 订阅到期/续费/欠费、AGY Gemini/Claude 分组额度 |
+| **模式切换** | 点击顶部模式胶囊或「设置 → 运行模式」，原 `~/.codex-2` / `~/.ag-profile-2` 完整保留，随时可切回 | 同左 |
+
+> 处于 `switcher` 模式时，`codex-profile` 与 `agy-profile` 会自动跳过启动前自动同步（避免单实例模式下产生无意义同步），且不会触碰双开副目录。
+
+### 7.2 桌面助手 v2.0.0 主要功能
+
+- **顶部一键切模式 + 设置页分段切换**：切换至 `switcher` 前可勾选「先将副号新记录同步回主号」与「自动关闭副号窗口」，并自动无损导入已有主副号凭据（**无需重新登录**）。
+- **实时配额与订阅展示**：
+  - Codex：通过隔离临时 `CODEX_HOME` 调用本地 `codex app-server`（`account/rateLimits/read`）读取实时 5h/7d 额度与 reset credits；通过 macOS 原生 `/usr/bin/curl --config -`（凭据经 stdin 传递，不暴露在 `argv`）查询 ChatGPT 订阅到期日、自动续费与欠费状态。
+  - Antigravity：通过隔离临时 `HOME` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 调用 `agy usage --json`（零钥匙串污染），**同时兼容标准 `antigravity` 与统一登录 `antigravity-unified` 两个钥匙串槽位**。
+- **管理账号与设置**：隔离浏览器 OAuth 新增登录、登记当前登录、备注编辑、排序、删除；可配置菜单栏显示剩余 `%`、额度窗口（`5h` / `7d`）、列表可见行数（`3` / `5` / `8`）、AGY 切号范围（`桌面端 + CLI` 或 `仅 CLI`）、低额度通知阈值、以及即将到期 Codex reset credit 自动消费开关。
+- **安全与权限边界**：凭据保险库位于 `~/.ai-profiles/switcher/`（目录 `0700`、凭据文件 `0600`），写入系统钥匙串全程通过 `/usr/bin/security -i` stdin；切换前拦截活跃任务，身份回读不一致自动回滚全部槽位。
+
+### 7.3 `ai-switcher` CLI 参考
+
+```bash
+# 查看或切换运行模式（dual | switcher）
+ai-switcher mode
+ai-switcher mode switcher
+ai-switcher mode dual
+
+# 无损导入现有主/副号凭据到保险库（零重登）
+ai-switcher seed 2
+
+# 查看当前模式、运行状态、活跃任务与全部账号缓存额度
+ai-switcher status
+
+# 刷新实时 5h/7d 额度与 ChatGPT 订阅状态（也可加 --dual 仅刷新双开主副号）
+ai-switcher usage
+ai-switcher usage --dual --profile 2
+
+# 隔离浏览器登录新增账号 / 登记当前登录 / 原子切换（AGY 可加 --cli-only 仅切 CLI 与钥匙串）
+ai-switcher add codex
+ai-switcher add antigravity
+ai-switcher register-current codex
+ai-switcher switch codex <account-id>
+ai-switcher switch antigravity <account-id> --cli-only
+
+# 备注、排序与移除
+ai-switcher note <account-id> "主力号"
+ai-switcher move <account-id> up
+ai-switcher remove <account-id>
+
+# 读取或修改统一设置（持久化于 ~/.ai-profiles/settings.json）
+ai-switcher settings
+ai-switcher settings --set statusBarUsageWindow='"weekly"'
+```
+
+---
+
+## 8. 多实例并行防踩踏协作规范
 
 四个实例同时访问同一份本地源码时，建议配合以下工程实践：
 
@@ -260,7 +325,7 @@ agy-profile sync 2 --only skills
 
 ---
 
-## 8. 上线验收清单（8 项实测）
+## 9. 上线验收清单（8 项实测）
 
 部署完成后，建议按以下清单逐项验证（不要只看到两个窗口就认为完成）：
 
@@ -275,7 +340,7 @@ agy-profile sync 2 --only skills
 
 ---
 
-## 9. 常见问题与卸载回滚
+## 10. 常见问题与卸载回滚
 
 ### Q1：可以开第 3 个、第 4 个实例吗？
 可以。将参数 `2` 替换为任意合法 ID（字母、数字、`-`、`_`，最长 24 字符），例如 `codex-profile init 3` / `agy-profile init work`。
@@ -319,6 +384,7 @@ rm -f ~/Library/LaunchAgents/local.ai-profiles.sync-hud.plist
 
 ---
 
-## License
+## 致谢与 License
 
-MIT License — 欢迎自取、魔改与反馈真机适配报告。使用多账号功能请遵守各自服务商的用户协议。
+- 单实例切号交互、Command Line Tools `ViewState` 技巧、实时额度与订阅展示架构参考了 [`liuzhao1225/codex-account-switcher`](https://github.com/liuzhao1225/codex-account-switcher)（MIT License）。
+- 本项目采用 **MIT License** — 欢迎自取、魔改与反馈真机适配报告。使用多账号功能请遵守各自服务商的用户协议。
